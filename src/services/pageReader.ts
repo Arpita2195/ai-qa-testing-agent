@@ -18,6 +18,14 @@ import { waitForRealContent } from "./pageWait";
 
 export { waitForRealContent };
 
+export interface ElementValidationAttributes {
+  min?: string;
+  max?: string;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+}
+
 export interface PageElement {
   tag: string;
   text: string;
@@ -26,8 +34,13 @@ export interface PageElement {
   href?: string;
   name?: string;
   placeholder?: string;
+  label?: string;
   value?: string;
   required?: boolean;
+  role?: string;
+  tabIndex?: number;
+  formSelector?: string;
+  validation?: ElementValidationAttributes;
   options?: Array<{ text: string; value: string }>;
 }
 
@@ -96,8 +109,24 @@ export function findLoginElements(elements: PageElement[]): LoginElements | null
   return { email, password, submit };
 }
 
-export async function extractScrapedPage(page: Page): Promise<ScrapedPage> {
-  return await page.evaluate<ScrapedPage>(`(() => {
+export interface ExtractPageOptions {
+  maxContentElements?: number;
+  maxLayoutElements?: number;
+  textLimit?: number;
+}
+
+function buildDomExtractionScript(config: {
+  includeMeta: boolean;
+  maxContentElements: number;
+  maxLayoutElements: number;
+  textLimit: number;
+}): string {
+  return `(() => {
+    const MAX_CONTENT = ${config.maxContentElements};
+    const MAX_LAYOUT = ${config.maxLayoutElements};
+    const TEXT_LIMIT = ${config.textLimit};
+    const INCLUDE_META = ${config.includeMeta ? "true" : "false"};
+
     function visible(element) {
       const style = window.getComputedStyle(element);
       const rect = element.getBoundingClientRect();
@@ -146,7 +175,6 @@ export async function extractScrapedPage(page: Page): Promise<ScrapedPage> {
         if (isUnique(candidate)) return candidate;
       }
 
-      // Check unique class name if distinctive (skip generic Angular/PrimeNG wrappers)
       if (element.classList && element.classList.length > 0) {
         for (const cls of Array.from(element.classList)) {
           if (!cls.startsWith("ng-") && !cls.startsWith("p-element") && cls.length > 2) {
@@ -173,6 +201,196 @@ export async function extractScrapedPage(page: Page): Promise<ScrapedPage> {
       return parts.join(" > ");
     }
 
+    function isLayoutNav(el) {
+      return Boolean(
+        el.closest("aside, nav, header, footer, .sidebar, .navbar, .menu, app-sidebar, app-header")
+      );
+    }
+
+    function isCustomInteractive(el) {
+      const tag = el.tagName.toLowerCase();
+      if (tag !== "div" && tag !== "span") return true;
+      const role = el.getAttribute("role");
+      const tabIdx = el.getAttribute("tabindex");
+      const hasOnClick = el.hasAttribute("onclick");
+      const editable = el.getAttribute("contenteditable") === "true";
+      const interactiveRoles = new Set([
+        "button", "tab", "combobox", "listbox", "checkbox",
+        "switch", "menuitem", "option", "radio", "link", "textbox",
+      ]);
+      if (hasOnClick || editable || (role && interactiveRoles.has(role)) || (tabIdx !== null && tabIdx !== "-1")) {
+        return true;
+      }
+      const style = window.getComputedStyle(el);
+      if (style.cursor === "pointer") {
+        const hasChildInteractive = Boolean(el.querySelector("a, button, input, select, textarea"));
+        const ownText = (el.textContent || "").trim();
+        return !hasChildInteractive && ownText.length > 0 && ownText.length <= 80;
+      }
+      return false;
+    }
+
+    function interactionPriority(el) {
+      const tag = el.tagName.toLowerCase();
+      if (tag === "input" || tag === "select" || tag === "textarea" || tag === "form") return 100;
+      if (tag === "button" || tag === "summary" || el.getAttribute("role") === "button" || el.getAttribute("role") === "tab") return 80;
+      if (el.getAttribute("role") || el.hasAttribute("onclick") || el.hasAttribute("tabindex")) return 60;
+      if (tag === "table" || tag === "th") return 50;
+      return 30;
+    }
+
+    function getLabelForElement(el) {
+      if (el instanceof HTMLElement && el.id) {
+        try {
+          const explicit = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+          if (explicit && explicit.textContent?.trim()) {
+            return explicit.textContent.trim();
+          }
+        } catch {}
+      }
+      const wrappingLabel = el.closest("label");
+      if (wrappingLabel && wrappingLabel.textContent?.trim()) {
+        return wrappingLabel.textContent.trim();
+      }
+      const labelledBy = el.getAttribute("aria-labelledby");
+      if (labelledBy) {
+        const labelEl = document.getElementById(labelledBy);
+        if (labelEl && labelEl.textContent?.trim()) {
+          return labelEl.textContent.trim();
+        }
+      }
+      return undefined;
+    }
+
+    function isSensitiveField(el, rawVal) {
+      const type = (el.getAttribute("type") || "").toLowerCase();
+      if (type === "password" || type === "hidden") return true;
+      const descriptor = [
+        el.getAttribute("name") || "",
+        el.id || "",
+        el.getAttribute("autocomplete") || "",
+        el.getAttribute("placeholder") || "",
+      ].join(" ").toLowerCase();
+      if (/password|passwd|secret|token|apikey|api_key|auth|csrf|cookie|session|bearer|ssn|cvv|card/.test(descriptor)) {
+        return true;
+      }
+      if (rawVal && (/^eyJ[a-zA-Z0-9_-]+\\./.test(rawVal) || /^bearer\\s+/i.test(rawVal))) {
+        return true;
+      }
+      return false;
+    }
+
+    const rawElements = Array.from(
+      document.querySelectorAll(
+        "a, button, input, form, select, textarea, table, summary, [role='button'], [role='tab'], [role='combobox'], [role='listbox'], [role='checkbox'], [role='switch'], [role='menuitem'], [role='option'], [role='radio'], [role='link'], [role='textbox'], [onclick], [tabindex]:not([tabindex='-1']), [contenteditable='true'], div, span, th"
+      ),
+    ).filter((el) => visible(el) && isCustomInteractive(el));
+
+    const deduplicated = [];
+    const seenSelectors = new Set();
+    for (const el of rawElements) {
+      const sel = selectorFor(el);
+      if (seenSelectors.has(sel)) continue;
+      seenSelectors.add(sel);
+      deduplicated.push({ el, sel, layout: isLayoutNav(el), priority: interactionPriority(el) });
+    }
+
+    const contentBucket = deduplicated
+      .filter((item) => !item.layout)
+      .sort((a, b) => b.priority - a.priority)
+      .slice(0, MAX_CONTENT);
+    const layoutBucket = deduplicated
+      .filter((item) => item.layout)
+      .sort((a, b) => b.priority - a.priority)
+      .slice(0, MAX_LAYOUT);
+
+    const prioritizedItems = [...contentBucket, ...layoutBucket];
+
+    const elements = prioritizedItems.map(({ el: element, sel }) => {
+      const tag = element.tagName.toLowerCase();
+      const label = getLabelForElement(element);
+      let text = "";
+      if (tag === "th") {
+        text = element.textContent?.trim() || "";
+      } else if (tag === "table") {
+        const ths = Array.from(element.querySelectorAll("th, [role='columnheader']"))
+          .map((th) => th.textContent?.trim())
+          .filter(Boolean);
+        text = ths.length > 0 ? "Columns: " + ths.join(", ") : (element.textContent?.trim() || "").slice(0, 100);
+      } else {
+        text =
+          element.getAttribute("aria-label")?.trim() ||
+          element.getAttribute("title")?.trim() ||
+          element.textContent?.trim() ||
+          label ||
+          element.getAttribute("placeholder")?.trim() ||
+          element.getAttribute("name")?.trim() ||
+          "";
+      }
+
+      const options = element instanceof HTMLSelectElement
+        ? Array.from(element.options).map((option) => ({
+            text: option.textContent?.trim() ?? "",
+            value: option.value,
+          }))
+        : undefined;
+
+      const rawVal = (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)
+        ? element.value
+        : undefined;
+      const safeVal = rawVal !== undefined && rawVal !== "" && !isSensitiveField(element, rawVal)
+        ? rawVal.slice(0, 120)
+        : undefined;
+
+      const validation = {};
+      if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+        if (element.min) validation.min = element.min;
+        if (element.max) validation.max = element.max;
+        if (element.minLength > 0) validation.minLength = element.minLength;
+        if (element.maxLength > 0 && element.maxLength < 524288) validation.maxLength = element.maxLength;
+        if (element.pattern) validation.pattern = element.pattern;
+      }
+
+      const parentForm = tag !== "form" ? element.closest("form") : null;
+      const formSelector = parentForm ? selectorFor(parentForm) : undefined;
+      const role = element.getAttribute("role") ?? undefined;
+      const tabAttr = element.getAttribute("tabindex");
+      const tabIndex = tabAttr !== null && Number.isFinite(Number(tabAttr)) ? Number(tabAttr) : undefined;
+
+      return {
+        tag,
+        text: text.slice(0, 120),
+        selector: sel,
+        type: element.getAttribute("type") ?? undefined,
+        href: element instanceof HTMLAnchorElement ? element.href : undefined,
+        name: element.getAttribute("name") ?? undefined,
+        placeholder: element.getAttribute("placeholder") ?? undefined,
+        label: label ? label.slice(0, 100) : undefined,
+        value: safeVal,
+        required: element instanceof HTMLInputElement ||
+          element instanceof HTMLSelectElement ||
+          element instanceof HTMLTextAreaElement
+          ? element.required
+          : undefined,
+        role,
+        tabIndex,
+        formSelector,
+        validation: Object.keys(validation).length > 0 ? validation : undefined,
+        options,
+      };
+    });
+
+    const pageText = (document.body?.innerText ?? "").trim().slice(0, TEXT_LIMIT);
+
+    if (!INCLUDE_META) {
+      return {
+        title: document.title,
+        url: window.location.href,
+        text: pageText,
+        elements,
+      };
+    }
+
     const headings = Array.from(
       document.querySelectorAll("h1, h2, h3, h4, h5, h6"),
     )
@@ -180,82 +398,38 @@ export async function extractScrapedPage(page: Page): Promise<ScrapedPage> {
       .map((h) => h.textContent?.trim() ?? "")
       .filter(Boolean);
 
-    function isLayoutNav(el) {
-      return Boolean(
-        el.closest("aside, nav, header, footer, .sidebar, .navbar, .menu, app-sidebar, app-header")
-      );
-    }
-
-    const rawElements = Array.from(
-      document.querySelectorAll("a, button, input, form, select, textarea, table, [role='button'], [role='tab'], [role='combobox'], [role='listbox'], [role='checkbox'], [role='switch'], th"),
-    ).filter(visible);
-
-    // Prioritize main page content (action buttons, search inputs, form fields, tabs, tables)
-    // over repetitive layout navigation (sidebar links, navbar menus)
-    const contentElements = rawElements.filter((el) => !isLayoutNav(el));
-    const layoutElements = rawElements.filter((el) => isLayoutNav(el));
-    const prioritizedElements = [...contentElements.slice(0, 70), ...layoutElements.slice(0, 20)];
-
-    const elements = prioritizedElements.map((element) => {
-        const tag = element.tagName.toLowerCase();
-        let text = "";
-        if (tag === "th") {
-          text = element.textContent?.trim() || "";
-        } else if (tag === "table") {
-          const ths = Array.from(element.querySelectorAll("th, [role='columnheader']"))
-            .map((th) => th.textContent?.trim())
-            .filter(Boolean);
-          text = ths.length > 0 ? "Columns: " + ths.join(", ") : (element.textContent?.trim() || "").slice(0, 100);
-        } else {
-          text =
-            element.getAttribute("aria-label")?.trim() ||
-            element.getAttribute("title")?.trim() ||
-            element.textContent?.trim() ||
-            element.getAttribute("placeholder")?.trim() ||
-            element.getAttribute("name")?.trim() ||
-            "";
-        }
-
-        const options = element instanceof HTMLSelectElement
-          ? Array.from(element.options).map((option) => ({
-              text: option.textContent?.trim() ?? "",
-              value: option.value,
-            }))
-          : undefined;
-
-        return {
-          tag,
-          text: text.slice(0, 120),
-          selector: selectorFor(element),
-          type: element.getAttribute("type") ?? undefined,
-          href: element instanceof HTMLAnchorElement ? element.href : undefined,
-          name: element.getAttribute("name") ?? undefined,
-          placeholder: element.getAttribute("placeholder") ?? undefined,
-          value:
-            (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) &&
-            element.getAttribute("type")?.toLowerCase() !== "password"
-              ? element.value
-              : undefined,
-          required: element instanceof HTMLInputElement ||
-            element instanceof HTMLSelectElement ||
-            element instanceof HTMLTextAreaElement
-            ? element.required
-            : undefined,
-          options,
-        };
-      });
-
     const parsed = new URL(window.location.href);
-
     return {
       url: window.location.href,
       path: parsed.pathname,
       title: document.title,
       headings,
-      text: (document.body?.innerText ?? "").trim().slice(0, 4000),
+      text: pageText,
       elements,
     };
-  })()`);
+  })()`;
+}
+
+export async function extractScrapedPage(
+  page: Page,
+  options: ExtractPageOptions = {},
+): Promise<ScrapedPage> {
+  const maxContentElements =
+    options.maxContentElements ??
+    (Number(process.env.CRAWLER_MAX_CONTENT_ELEMENTS) || 120);
+  const maxLayoutElements =
+    options.maxLayoutElements ??
+    (Number(process.env.CRAWLER_MAX_LAYOUT_ELEMENTS) || 30);
+  const textLimit = options.textLimit ?? 4000;
+
+  return await page.evaluate<ScrapedPage>(
+    buildDomExtractionScript({
+      includeMeta: true,
+      maxContentElements,
+      maxLayoutElements,
+      textLimit,
+    }),
+  );
 }
 
 export async function performStockFlowLogin(
@@ -565,111 +739,14 @@ export async function readPage(url: string, steps: string[] = []): Promise<PageD
     }
     await waitForRealContent(page, 30000);
 
-    return await page.evaluate<PageData>(`(() => {
-      function visible(element) {
-        const style = window.getComputedStyle(element);
-        const rect = element.getBoundingClientRect();
-        return (
-          style.visibility !== "hidden" &&
-          style.display !== "none" &&
-          rect.width > 0 &&
-          rect.height > 0
-        );
-      }
-
-      function selectorFor(element) {
-        const tagName = element.tagName.toLowerCase();
-        const isUnique = (selector) => document.querySelectorAll(selector).length === 1;
-
-        if (element instanceof HTMLElement && element.id) {
-          const idSelector = "#" + CSS.escape(element.id);
-          if (isUnique(idSelector)) {
-            return idSelector;
-          }
-        }
-
-        for (const attribute of ["data-testid", "data-test", "data-qa", "name", "aria-label", "placeholder"]) {
-          const value = element.getAttribute(attribute);
-          if (!value) continue;
-          const candidate = tagName + "[" + attribute + "=" + JSON.stringify(value) + "]";
-          if (isUnique(candidate)) return candidate;
-        }
-
-        if (element instanceof HTMLAnchorElement && element.getAttribute("href")) {
-          const candidate = "a[href=" + JSON.stringify(element.getAttribute("href")) + "]";
-          if (isUnique(candidate)) return candidate;
-        }
-
-        if (
-          (element instanceof HTMLInputElement || element instanceof HTMLButtonElement) &&
-          element.type
-        ) {
-          const candidate = tagName + "[type=" + JSON.stringify(element.type) + "]";
-          if (isUnique(candidate)) return candidate;
-        }
-
-        const parts = [];
-        let current = element;
-        while (current && current !== document.documentElement) {
-          const currentTag = current.tagName.toLowerCase();
-          const siblings = current.parentElement
-            ? Array.from(current.parentElement.children).filter(
-                (sibling) => sibling.tagName === current.tagName,
-              )
-            : [];
-          const index = siblings.indexOf(current) + 1;
-          parts.unshift(currentTag + ":nth-of-type(" + index + ")");
-          current = current.parentElement;
-        }
-
-        return parts.join(" > ");
-      }
-
-      const elements = Array.from(
-        document.querySelectorAll("a, button, input, form, select, textarea"),
-      )
-        .filter(visible)
-        .slice(0, 40)
-        .map((element) => {
-          const tag = element.tagName.toLowerCase();
-          const text =
-            element.textContent?.trim() ||
-            element.getAttribute("placeholder") ||
-            element.getAttribute("name") ||
-            "";
-          const options = element instanceof HTMLSelectElement
-            ? Array.from(element.options).map((option) => ({
-                text: option.textContent?.trim() ?? "",
-                value: option.value,
-              }))
-            : undefined;
-          return {
-            tag,
-            text,
-            selector: selectorFor(element),
-            type: element.getAttribute("type") ?? undefined,
-            href: element instanceof HTMLAnchorElement ? element.href : undefined,
-            name: element.getAttribute("name") ?? undefined,
-            placeholder: element.getAttribute("placeholder") ?? undefined,
-            value: element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement
-              ? element.value
-              : undefined,
-            required: element instanceof HTMLInputElement ||
-              element instanceof HTMLSelectElement ||
-              element instanceof HTMLTextAreaElement
-              ? element.required
-              : undefined,
-            options,
-          };
-        });
-
-      return {
-        title: document.title,
-        url: window.location.href,
-        text: (document.body?.innerText ?? "").trim().slice(0, 4000),
-        elements,
-      };
-    })()`);
+    return await page.evaluate<PageData>(
+      buildDomExtractionScript({
+        includeMeta: false,
+        maxContentElements: Number(process.env.CRAWLER_MAX_CONTENT_ELEMENTS) || 100,
+        maxLayoutElements: 20,
+        textLimit: 4000,
+      }),
+    );
   } finally {
     await browser.close().catch(() => {});
   }

@@ -19,7 +19,9 @@ export interface SafeProjectAiConfig {
   hasPrimaryApiKey: boolean;
   hasReviewerApiKey: boolean;
   twoStageReviewEnabled: boolean;
+  reviewProvider: AIProviderType;
   reviewModel: string;
+  reviewBaseUrl?: string;
   baseUrl?: string;
   isDefault: boolean;
   updatedAt?: Date;
@@ -33,7 +35,9 @@ export interface DecryptedProjectAiConfig {
   apiKey?: string;
   baseUrl?: string;
   twoStageReviewEnabled: boolean;
+  reviewProvider: AIProviderType;
   reviewModel: string;
+  reviewBaseUrl?: string;
   reviewerApiKey?: string;
 }
 
@@ -44,7 +48,9 @@ export interface SaveProjectAiConfigInput {
   clearApiKey?: boolean;
   baseUrl?: string | null;
   twoStageReviewEnabled?: boolean;
+  reviewProvider?: AIProviderType | null;
   reviewModel?: string | null;
+  reviewBaseUrl?: string | null;
   reviewerApiKey?: string | null;
   clearReviewerApiKey?: boolean;
 }
@@ -55,8 +61,30 @@ export interface TestProjectAiConfigInput {
   apiKey?: string | null;
   baseUrl?: string | null;
   testReviewer?: boolean;
+  reviewProvider?: AIProviderType | null;
   reviewModel?: string | null;
+  reviewBaseUrl?: string | null;
   reviewerApiKey?: string | null;
+}
+
+export function getEnvApiKeyForProvider(provider: AIProviderType): string | undefined {
+  switch (provider) {
+    case "gemini":
+      return process.env.GEMINI_API_KEY?.trim() || env.GEMINI_API_KEY?.trim() || undefined;
+    case "openai":
+      return process.env.OPENAI_API_KEY?.trim() || env.OPENAI_API_KEY?.trim() || undefined;
+    case "groq":
+      return process.env.GROQ_API_KEY?.trim() || env.GROQ_API_KEY?.trim() || undefined;
+    case "ollama":
+      return undefined;
+  }
+}
+
+export function getDefaultReviewModelForProvider(provider: AIProviderType): string {
+  if (provider === "groq") {
+    return process.env.GROQ_MODEL?.trim() || env.GROQ_MODEL?.trim() || "openai/gpt-oss-120b";
+  }
+  return getDefaultModelForProvider(provider);
 }
 
 /**
@@ -124,11 +152,13 @@ export async function getProjectAiConfig(projectId: string): Promise<SafeProject
     api_key_enc: string | null;
     base_url: string | null;
     two_stage_review_enabled: boolean | null;
+    review_provider?: string | null;
     review_model: string | null;
+    review_base_url?: string | null;
     updated_at: Date;
     updated_by: string | null;
   }>(
-    `SELECT provider, model, api_key_enc, base_url, two_stage_review_enabled, review_model, updated_at, updated_by
+    `SELECT provider, model, api_key_enc, base_url, two_stage_review_enabled, review_provider, review_model, review_base_url, updated_at, updated_by
      FROM project_ai_configurations
      WHERE project_id = $1`,
     [projectId],
@@ -150,24 +180,32 @@ export async function getProjectAiConfig(projectId: string): Promise<SafeProject
   }
 
   if (!result?.rows || result.rows.length === 0) {
-    const hasReviewerKey = credsMap.get("groq") || Boolean(process.env.GROQ_API_KEY);
+    const defaultReviewProvider: AIProviderType = "groq";
+    const hasReviewerKey = Boolean(
+      credsMap.get(defaultReviewProvider) || getEnvApiKeyForProvider(defaultReviewProvider),
+    );
     return {
       projectId,
       provider: "gemini",
       model: DEFAULT_MODELS.gemini,
       hasApiKey: false,
       hasPrimaryApiKey: false,
-      hasReviewerApiKey: Boolean(hasReviewerKey),
+      hasReviewerApiKey: hasReviewerKey,
       twoStageReviewEnabled: false,
-      reviewModel: "openai/gpt-oss-120b",
+      reviewProvider: defaultReviewProvider,
+      reviewModel: getDefaultReviewModelForProvider(defaultReviewProvider),
       isDefault: true,
     };
   }
 
   const row = result.rows[0];
   const provider = (row.provider as AIProviderType) || "gemini";
+  const reviewProvider = (row.review_provider as AIProviderType) || "groq";
   const hasPrimaryApiKey = Boolean(credsMap.get(provider) || row.api_key_enc);
-  const hasReviewerApiKey = Boolean(credsMap.get("groq") || process.env.GROQ_API_KEY);
+  const hasReviewerApiKey =
+    reviewProvider === "ollama"
+      ? true
+      : Boolean(credsMap.get(reviewProvider) || getEnvApiKeyForProvider(reviewProvider));
 
   return {
     projectId,
@@ -177,7 +215,9 @@ export async function getProjectAiConfig(projectId: string): Promise<SafeProject
     hasPrimaryApiKey,
     hasReviewerApiKey,
     twoStageReviewEnabled: Boolean(row.two_stage_review_enabled),
-    reviewModel: row.review_model || "openai/gpt-oss-120b",
+    reviewProvider,
+    reviewModel: row.review_model || getDefaultReviewModelForProvider(reviewProvider),
+    reviewBaseUrl: row.review_base_url || undefined,
     baseUrl: row.base_url || undefined,
     isDefault: false,
     updatedAt: row.updated_at,
@@ -198,9 +238,11 @@ export async function getDecryptedProjectAiConfig(
     api_key_enc: string | null;
     base_url: string | null;
     two_stage_review_enabled: boolean | null;
+    review_provider?: string | null;
     review_model: string | null;
+    review_base_url?: string | null;
   }>(
-    `SELECT provider, model, api_key_enc, base_url, two_stage_review_enabled, review_model
+    `SELECT provider, model, api_key_enc, base_url, two_stage_review_enabled, review_provider, review_model, review_base_url
      FROM project_ai_configurations
      WHERE project_id = $1`,
     [projectId],
@@ -229,20 +271,24 @@ export async function getDecryptedProjectAiConfig(
   }
 
   if (!result?.rows || result.rows.length === 0) {
-    const reviewerKey = credsMap.get("groq") || process.env.GROQ_API_KEY || env.GROQ_API_KEY;
+    const defaultReviewProvider: AIProviderType = "groq";
+    const reviewerKey =
+      credsMap.get(defaultReviewProvider) || getEnvApiKeyForProvider(defaultReviewProvider);
     return {
       projectId,
       provider: "gemini",
       model: DEFAULT_MODELS.gemini,
-      apiKey: credsMap.get("gemini") || process.env.GEMINI_API_KEY,
+      apiKey: credsMap.get("gemini") || getEnvApiKeyForProvider("gemini"),
       twoStageReviewEnabled: false,
-      reviewModel: "openai/gpt-oss-120b",
+      reviewProvider: defaultReviewProvider,
+      reviewModel: getDefaultReviewModelForProvider(defaultReviewProvider),
       reviewerApiKey: reviewerKey,
     };
   }
 
   const row = result.rows[0];
   const provider = (row.provider as AIProviderType) || "gemini";
+  const reviewProvider = (row.review_provider as AIProviderType) || "groq";
 
   let primaryApiKey = credsMap.get(provider);
   if (!primaryApiKey && row.api_key_enc) {
@@ -253,7 +299,12 @@ export async function getDecryptedProjectAiConfig(
     }
   }
 
-  const reviewerApiKey = credsMap.get("groq") || process.env.GROQ_API_KEY || env.GROQ_API_KEY;
+  const reviewerApiKey =
+    reviewProvider === "ollama"
+      ? undefined
+      : credsMap.get(reviewProvider) ||
+        (reviewProvider === provider ? primaryApiKey : undefined) ||
+        getEnvApiKeyForProvider(reviewProvider);
 
   return {
     projectId,
@@ -262,7 +313,9 @@ export async function getDecryptedProjectAiConfig(
     apiKey: primaryApiKey,
     baseUrl: row.base_url || undefined,
     twoStageReviewEnabled: Boolean(row.two_stage_review_enabled),
-    reviewModel: row.review_model || "openai/gpt-oss-120b",
+    reviewProvider,
+    reviewModel: row.review_model?.trim() || getDefaultReviewModelForProvider(reviewProvider),
+    reviewBaseUrl: row.review_base_url || undefined,
     reviewerApiKey,
   };
 }
@@ -285,8 +338,17 @@ export async function saveProjectAiConfig(
     });
   }
 
+  const reviewProvider: AIProviderType = (input.reviewProvider as AIProviderType) || "groq";
+  if (!["gemini", "openai", "ollama", "groq"].includes(reviewProvider)) {
+    throw new AIProviderError({
+      message: `Invalid reviewer AI provider '${reviewProvider}'. Must be one of: gemini, openai, ollama, groq`,
+      code: "CONFIGURATION_ERROR",
+      provider: "groq",
+    });
+  }
+
   const model = input.model?.trim() || null;
-  const reviewModel = input.reviewModel?.trim() || "openai/gpt-oss-120b";
+  const reviewModel = input.reviewModel?.trim() || getDefaultReviewModelForProvider(reviewProvider);
   const twoStageReviewEnabled = input.twoStageReviewEnabled ?? false;
 
   // Validate Ollama base URL if provider is Ollama
@@ -294,6 +356,15 @@ export async function saveProjectAiConfig(
   if (provider === "ollama") {
     const rawUrl = input.baseUrl?.trim() || "http://127.0.0.1:11434";
     baseUrl = validateOllamaBaseUrl(rawUrl, {
+      allowLocalhost: true,
+      allowPrivateNetworks: isAllowPrivateTargets(),
+    });
+  }
+
+  let reviewBaseUrl: string | null = null;
+  if (reviewProvider === "ollama") {
+    const rawReviewUrl = input.reviewBaseUrl?.trim() || "http://127.0.0.1:11434";
+    reviewBaseUrl = validateOllamaBaseUrl(rawReviewUrl, {
       allowLocalhost: true,
       allowPrivateNetworks: isAllowPrivateTargets(),
     });
@@ -319,20 +390,20 @@ export async function saveProjectAiConfig(
     );
   }
 
-  // Handle reviewer API key encryption or clearing
+  // Handle reviewer API key encryption or clearing for the configured reviewer provider
   if (input.clearReviewerApiKey) {
     await pool.query(
-      `DELETE FROM project_ai_provider_credentials WHERE project_id = $1 AND provider = 'groq'`,
-      [projectId],
+      `DELETE FROM project_ai_provider_credentials WHERE project_id = $1 AND provider = $2`,
+      [projectId, reviewProvider],
     );
   } else if (input.reviewerApiKey && input.reviewerApiKey.trim()) {
     const reviewerKeyEnc = encryptSecret(input.reviewerApiKey.trim());
     await pool.query(
       `INSERT INTO project_ai_provider_credentials (project_id, provider, api_key_enc, updated_at)
-       VALUES ($1, 'groq', $2, NOW())
+       VALUES ($1, $2, $3, NOW())
        ON CONFLICT (project_id, provider)
        DO UPDATE SET api_key_enc = EXCLUDED.api_key_enc, updated_at = NOW()`,
-      [projectId, reviewerKeyEnc],
+      [projectId, reviewProvider, reviewerKeyEnc],
     );
   }
 
@@ -343,8 +414,8 @@ export async function saveProjectAiConfig(
     // Explicit API key update or clear
     await pool.query(
       `INSERT INTO project_ai_configurations
-         (project_id, provider, model, api_key_enc, base_url, two_stage_review_enabled, review_model, updated_by, created_by, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, NOW())
+         (project_id, provider, model, api_key_enc, base_url, two_stage_review_enabled, review_provider, review_model, review_base_url, updated_by, created_by, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, NOW())
        ON CONFLICT (project_id)
        DO UPDATE SET
          provider = EXCLUDED.provider,
@@ -352,27 +423,31 @@ export async function saveProjectAiConfig(
          api_key_enc = EXCLUDED.api_key_enc,
          base_url = EXCLUDED.base_url,
          two_stage_review_enabled = EXCLUDED.two_stage_review_enabled,
+         review_provider = EXCLUDED.review_provider,
          review_model = EXCLUDED.review_model,
+         review_base_url = EXCLUDED.review_base_url,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()`,
-      [projectId, provider, model, apiKeyEnc, baseUrl, twoStageReviewEnabled, reviewModel, safeUserId],
+      [projectId, provider, model, apiKeyEnc, baseUrl, twoStageReviewEnabled, reviewProvider, reviewModel, reviewBaseUrl, safeUserId],
     );
   } else {
     // Retain existing API key if present
     await pool.query(
       `INSERT INTO project_ai_configurations
-         (project_id, provider, model, api_key_enc, base_url, two_stage_review_enabled, review_model, updated_by, created_by, updated_at)
-       VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $7, NOW())
+         (project_id, provider, model, api_key_enc, base_url, two_stage_review_enabled, review_provider, review_model, review_base_url, updated_by, created_by, updated_at)
+       VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $9, NOW())
        ON CONFLICT (project_id)
        DO UPDATE SET
          provider = EXCLUDED.provider,
          model = EXCLUDED.model,
          base_url = EXCLUDED.base_url,
          two_stage_review_enabled = EXCLUDED.two_stage_review_enabled,
+         review_provider = EXCLUDED.review_provider,
          review_model = EXCLUDED.review_model,
+         review_base_url = EXCLUDED.review_base_url,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()`,
-      [projectId, provider, model, baseUrl, twoStageReviewEnabled, reviewModel, safeUserId],
+      [projectId, provider, model, baseUrl, twoStageReviewEnabled, reviewProvider, reviewModel, reviewBaseUrl, safeUserId],
     );
   }
 
@@ -405,15 +480,35 @@ export async function testProjectAiConfig(
   const existing = await getDecryptedProjectAiConfig(projectId);
 
   if (input.testReviewer) {
-    const model = input.reviewModel?.trim() || existing?.reviewModel || "openai/gpt-oss-120b";
-    const apiKey = input.reviewerApiKey?.trim() || existing?.reviewerApiKey;
+    const reviewProvider: AIProviderType =
+      (input.reviewProvider as AIProviderType) || existing?.reviewProvider || "groq";
+    const model =
+      input.reviewModel?.trim() ||
+      existing?.reviewModel ||
+      getDefaultReviewModelForProvider(reviewProvider);
+    const apiKey =
+      reviewProvider === "ollama"
+        ? undefined
+        : input.reviewerApiKey?.trim() ||
+          (reviewProvider === existing?.reviewProvider ? existing?.reviewerApiKey : undefined) ||
+          getEnvApiKeyForProvider(reviewProvider);
 
     try {
+      let reviewBaseUrl: string | undefined;
+      if (reviewProvider === "ollama") {
+        const rawUrl =
+          input.reviewBaseUrl?.trim() || existing?.reviewBaseUrl || "http://127.0.0.1:11434";
+        reviewBaseUrl = validateOllamaBaseUrl(rawUrl, {
+          allowLocalhost: true,
+          allowPrivateNetworks: isAllowPrivateTargets(),
+        });
+      }
       const config: AIProviderConfig = {
         model,
         apiKey,
+        baseUrl: reviewBaseUrl,
       };
-      const provider = getAIProvider("groq", config);
+      const provider = getAIProvider(reviewProvider, config);
       const result = await provider.testConnection();
       if (!result.success && result.error) {
         return {
@@ -426,7 +521,7 @@ export async function testProjectAiConfig(
       const rawMessage = error instanceof Error ? error.message : String(error);
       return {
         success: false,
-        provider: "groq",
+        provider: reviewProvider,
         model,
         latencyMs: 0,
         error: sanitizeErrorMessage(rawMessage),

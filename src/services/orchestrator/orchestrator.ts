@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
-import { env } from "../../config/env";
+import { invokeAIProviderWithRetry } from "../generator";
+import { AIProviderError } from "../ai/types";
 import {
   WHITELISTED_TOOLS,
   type ToolContext,
@@ -15,6 +15,7 @@ export interface OrchestratorRequest {
   branch?: string;
   environment?: string;
   maxSteps?: number;
+  createdBy?: string;
 }
 
 export interface StepAuditLog {
@@ -61,6 +62,7 @@ export async function generateOrchestratorPlan(
     changedFiles?: string[];
     environment?: string;
     commitSha?: string;
+    createdBy?: string;
   },
 ): Promise<OrchestratorPlan> {
   const toolsDescription = Object.values(WHITELISTED_TOOLS)
@@ -101,18 +103,24 @@ Return JSON only conforming to:
 }`;
 
   try {
-    const client = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
-    const response = await client.models.generateContent({
-      model: env.AI_MODEL,
-      contents: prompt,
-      config: { responseMimeType: "application/json" },
+    const responseText = await invokeAIProviderWithRetry(prompt, {
+      projectId: context.projectId,
+      feature: "orchestrator_planning",
+      maxOutputTokens: 1500,
+      temperature: 0.1,
+      createdBy: context.createdBy,
     });
 
-    if (!response.text) {
+    if (!responseText || !responseText.trim()) {
       throw new Error("Empty response from AI orchestrator");
     }
 
-    const parsed = JSON.parse(response.text);
+    const cleanedText = responseText
+      .trim()
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+    const parsed = JSON.parse(cleanedText);
     const validated = orchestratorPlanSchema.safeParse(parsed);
     if (!validated.success) {
       throw new Error(`Invalid orchestrator plan: ${validated.error.message}`);
@@ -128,8 +136,15 @@ Return JSON only conforming to:
     }
 
     return validated.data;
-  } catch {
-    // Deterministic fallback plan if AI is unavailable or prompt was invalid
+  } catch (err) {
+    if (
+      (err instanceof AIProviderError && err.code === "BUDGET_EXCEEDED") ||
+      (err as { code?: string })?.code === "BUDGET_EXCEEDED" ||
+      (err as { statusCode?: number })?.statusCode === 429
+    ) {
+      throw err;
+    }
+    // Deterministic fallback plan if AI is unavailable or prompt/output was invalid
     return buildDeterministicFallbackPlan(context);
   }
 }
@@ -204,6 +219,7 @@ export async function orchestrate(request: OrchestratorRequest): Promise<Orchest
     changedFiles: request.changedFiles,
     environment: request.environment,
     commitSha: request.commitSha,
+    createdBy: request.createdBy,
   });
 
   const stepsToExecute = plan.planned_steps.slice(0, maxSteps);

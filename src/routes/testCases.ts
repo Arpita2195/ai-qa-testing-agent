@@ -3,6 +3,7 @@ import { z } from "zod";
 import { pool } from "../config/db";
 import { redactSecrets } from "../services/runner";
 import { assertProjectAccess } from "../services/authService";
+import { logAuditEvent } from "../services/auditLogger";
 
 const createTestCaseSchema = z.object({
   title: z.string().min(1),
@@ -54,7 +55,11 @@ const testCaseRoutes: FastifyPluginAsync = async (fastify) => {
         return reply.code(404).send({ error: "Project not found" });
       }
 
-      const reviewStatus = body.data.review_status ?? "approved";
+      const reviewStatus = body.data.review_status ?? "pending";
+      if (reviewStatus !== "pending" && request.user) {
+        await assertProjectAccess(request.user, params.data.projectId, "qa_manager");
+      }
+
       const result = await pool.query(
         `INSERT INTO test_cases (id, project_id, title, description, steps, expected_result, review_status)
          VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6)
@@ -70,6 +75,18 @@ const testCaseRoutes: FastifyPluginAsync = async (fastify) => {
       );
 
       const row = result.rows[0];
+      if (reviewStatus !== "pending") {
+        await logAuditEvent({
+          actorId: request.user?.id,
+          projectId: params.data.projectId,
+          action: "TEST_CASE_CREATED_WITH_REVIEW_STATUS",
+          targetResource: row?.id,
+          outcome: "success",
+          details: { reviewStatus },
+          ipAddress: request.ip,
+        });
+      }
+
       return reply.code(201).send({
         ...row,
         title: redactSecrets(row.title),
@@ -142,6 +159,16 @@ const testCaseRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     const row = result.rows[0];
+    await logAuditEvent({
+      actorId: request.user?.id,
+      projectId: tcCheck.rows[0].project_id,
+      action: "TEST_CASE_REVIEW_UPDATED",
+      targetResource: params.data.id,
+      outcome: "success",
+      details: { reviewStatus: body.data.review_status },
+      ipAddress: request.ip,
+    });
+
     return {
       ...row,
       title: redactSecrets(row.title),
@@ -242,6 +269,18 @@ const testCaseRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     const row = result.rows[0];
+    if (body.data.review_status !== undefined) {
+      await logAuditEvent({
+        actorId: request.user?.id,
+        projectId,
+        action: "TEST_CASE_REVIEW_UPDATED",
+        targetResource: params.data.id,
+        outcome: "success",
+        details: { reviewStatus: body.data.review_status },
+        ipAddress: request.ip,
+      });
+    }
+
     return {
       ...row,
       title: redactSecrets(row.title),

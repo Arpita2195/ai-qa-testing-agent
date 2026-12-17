@@ -113,7 +113,7 @@ async function handleRunWebTests(
         [project.id],
       );
 
-  const testCases = testCasesQuery.rows;
+  const testCases = testCasesQuery.rows.filter((tc) => tc.review_status === "approved");
   const results: Array<{
     id: string;
     testCaseId: string;

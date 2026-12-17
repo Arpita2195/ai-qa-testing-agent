@@ -3,6 +3,30 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import type { Page } from "@playwright/test";
+import {
+  SecurityError,
+  isAllowPrivateTargets,
+  warnPrivateTargetsIfNeeded,
+  parseIpv4ToNumber,
+  inIpv4RestrictedRange,
+  parseIpv6Bytes,
+  inIpv6RestrictedRange,
+  isIpPrivateOrRestricted,
+  isCloudMetadataTarget,
+  isInternalHostname,
+} from "./security/ipRangeGuard";
+
+export {
+  SecurityError,
+  isAllowPrivateTargets,
+  parseIpv4ToNumber,
+  inIpv4RestrictedRange,
+  parseIpv6Bytes,
+  inIpv6RestrictedRange,
+  isIpPrivateOrRestricted,
+  isCloudMetadataTarget,
+  isInternalHostname,
+};
 
 export interface UrlGuardResult {
   valid: boolean;
@@ -34,357 +58,6 @@ export interface SafeFetchResponse {
   redirected: boolean;
   text(): Promise<string>;
   json<T = unknown>(): Promise<T>;
-}
-
-export class SecurityError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "SecurityError";
-  }
-}
-
-export function isAllowPrivateTargets(): boolean {
-  return process.env.ALLOW_PRIVATE_TARGETS === "true";
-}
-
-let warnedPrivateTargets = false;
-function warnPrivateTargetsIfNeeded(): void {
-  if (isAllowPrivateTargets() && !warnedPrivateTargets) {
-    warnedPrivateTargets = true;
-    console.warn(
-      "[urlGuard] WARNING: ALLOW_PRIVATE_TARGETS is enabled; local and private targets are allowed for development.",
-    );
-  }
-}
-
-/**
- * Parses IPv4 representation (dotted decimal, dword/integer, hex, octal, shortened 2/3-part)
- * into a 32-bit unsigned numeric integer.
- * Returns null if not a valid IPv4 representation.
- */
-export function parseIpv4ToNumber(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-
-  // Standalone hex integer (e.g. 0x7f000001)
-  if (/^0x[0-9a-f]+$/i.test(trimmed)) {
-    const val = parseInt(trimmed, 16);
-    if (!Number.isNaN(val) && val >= 0 && val <= 0xffffffff) {
-      return val >>> 0;
-    }
-    return null;
-  }
-
-  // Standalone octal integer with leading zero (e.g. 017700000001)
-  if (/^0[0-7]+$/.test(trimmed)) {
-    const val = parseInt(trimmed, 8);
-    if (!Number.isNaN(val) && val >= 0 && val <= 0xffffffff) {
-      return val >>> 0;
-    }
-    return null;
-  }
-
-  // Standalone decimal integer (e.g. 2130706433)
-  if (/^\d+$/.test(trimmed)) {
-    const val = parseInt(trimmed, 10);
-    if (!Number.isNaN(val) && val >= 0 && val <= 0xffffffff) {
-      return val >>> 0;
-    }
-    return null;
-  }
-
-  // Dotted notation (1 to 4 parts)
-  const parts = trimmed.split(".");
-  if (parts.length >= 1 && parts.length <= 4) {
-    const nums: number[] = [];
-    for (const part of parts) {
-      if (/^0x[0-9a-f]+$/i.test(part)) {
-        nums.push(parseInt(part, 16));
-      } else if (/^0[0-7]+$/.test(part)) {
-        nums.push(parseInt(part, 8));
-      } else if (/^\d+$/.test(part)) {
-        nums.push(parseInt(part, 10));
-      } else {
-        return null;
-      }
-    }
-    if (nums.some((n) => Number.isNaN(n) || n < 0)) return null;
-
-    if (nums.length === 1) {
-      if (nums[0] > 0xffffffff) return null;
-      return nums[0] >>> 0;
-    } else if (nums.length === 2) {
-      if (nums[0] > 0xff || nums[1] > 0xffffff) return null;
-      return ((nums[0] << 24) | nums[1]) >>> 0;
-    } else if (nums.length === 3) {
-      if (nums[0] > 0xff || nums[1] > 0xff || nums[2] > 0xffff) return null;
-      return ((nums[0] << 24) | (nums[1] << 16) | nums[2]) >>> 0;
-    } else if (nums.length === 4) {
-      if (nums.some((n) => n > 0xff)) return null;
-      return ((nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]) >>> 0;
-    }
-  }
-
-  return null;
-}
-
-/**
- * Checks if a 32-bit unsigned integer falls into any private, loopback, multicast, or restricted IPv4 CIDRs.
- */
-export function inIpv4RestrictedRange(num: number): boolean {
-  // 0.0.0.0/8 (Current network / unspecified)
-  if (((num & 0xff000000) >>> 0) === 0x00000000) return true;
-  // 10.0.0.0/8 (Private)
-  if (((num & 0xff000000) >>> 0) === 0x0a000000) return true;
-  // 100.64.0.0/10 (Carrier-grade NAT)
-  if (((num & 0xffc00000) >>> 0) === 0x64400000) return true;
-  // 127.0.0.0/8 (Loopback)
-  if (((num & 0xff000000) >>> 0) === 0x7f000000) return true;
-  // 169.254.0.0/16 (Link-local & cloud metadata)
-  if (((num & 0xffff0000) >>> 0) === 0xa9fe0000) return true;
-  // 172.16.0.0/12 (Private 172.16.0.0 - 172.31.255.255)
-  if (((num & 0xfff00000) >>> 0) === 0xac100000) return true;
-  // 192.0.0.0/24 (IETF Protocol Assignments)
-  if (((num & 0xffffff00) >>> 0) === 0xc0000000) return true;
-  // 192.0.2.0/24 (TEST-NET-1 documentation)
-  if (((num & 0xffffff00) >>> 0) === 0xc0000200) return true;
-  // 192.88.99.0/24 (6to4 Relay Anycast)
-  if (((num & 0xffffff00) >>> 0) === 0xc0586300) return true;
-  // 192.168.0.0/16 (Private)
-  if (((num & 0xffff0000) >>> 0) === 0xc0a80000) return true;
-  // 198.18.0.0/15 (Network benchmark tests 198.18.0.0 - 198.19.255.255)
-  if (((num & 0xfffe0000) >>> 0) === 0xc6120000) return true;
-  // 198.51.100.0/24 (TEST-NET-2 documentation)
-  if (((num & 0xffffff00) >>> 0) === 0xc6336400) return true;
-  // 203.0.113.0/24 (TEST-NET-3 documentation)
-  if (((num & 0xffffff00) >>> 0) === 0xcb007100) return true;
-  // 224.0.0.0/4 (Multicast 224.0.0.0 - 239.255.255.255)
-  if (((num & 0xf0000000) >>> 0) === 0xe0000000) return true;
-  // 240.0.0.0/4 (Reserved / Future Use 240.0.0.0 - 255.255.255.255)
-  if (((num & 0xf0000000) >>> 0) === 0xf0000000) return true;
-  return false;
-}
-
-/**
- * Parses IPv6 address into exactly 16 bytes.
- * Supports compressed format (::), IPv4-mapped (::ffff:127.0.0.1), and hex formats.
- */
-export function parseIpv6Bytes(ipStr: string): number[] | null {
-  let ip = ipStr.trim().toLowerCase();
-  if (ip.startsWith("[") && ip.endsWith("]")) {
-    ip = ip.slice(1, -1);
-  }
-  const zoneIndex = ip.indexOf("%");
-  if (zoneIndex !== -1) {
-    ip = ip.slice(0, zoneIndex);
-  }
-
-  // Handle embedded dotted IPv4 at the end (e.g. ::ffff:192.168.1.1 or ::127.0.0.1)
-  const lastColon = ip.lastIndexOf(":");
-  if (lastColon !== -1 && ip.slice(lastColon + 1).includes(".")) {
-    const parts = ip.slice(lastColon + 1).split(".").map(Number);
-    if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) {
-      return null;
-    }
-    const h1 = (((parts[0] << 8) | parts[1]) >>> 0).toString(16);
-    const h2 = (((parts[2] << 8) | parts[3]) >>> 0).toString(16);
-    ip = ip.slice(0, lastColon) + ":" + h1 + ":" + h2;
-  }
-
-  const parts = ip.split("::");
-  if (parts.length > 2) return null;
-
-  const head: number[] = [];
-  const tail: number[] = [];
-
-  if (parts[0]) {
-    for (const item of parts[0].split(":")) {
-      if (!/^[0-9a-f]{1,4}$/i.test(item)) return null;
-      const val = parseInt(item, 16);
-      head.push((val >> 8) & 0xff, val & 0xff);
-    }
-  }
-
-  if (parts.length === 2 && parts[1]) {
-    for (const item of parts[1].split(":")) {
-      if (!/^[0-9a-f]{1,4}$/i.test(item)) return null;
-      const val = parseInt(item, 16);
-      tail.push((val >> 8) & 0xff, val & 0xff);
-    }
-  }
-
-  const fill = 16 - (head.length + tail.length);
-  if (parts.length === 2) {
-    if (fill < 0) return null;
-    return [...head, ...new Array(fill).fill(0), ...tail];
-  }
-  return head.length === 16 ? head : null;
-}
-
-/**
- * Checks if 16-byte IPv6 falls into loopback, private, ULA, link-local, multicast,
- * documentation, or embedded IPv4 restricted ranges.
- */
-export function inIpv6RestrictedRange(bytes: number[]): boolean {
-  // ::/128 (Unspecified)
-  if (bytes.every((b) => b === 0)) return true;
-  // ::1/128 (Loopback)
-  if (bytes.slice(0, 15).every((b) => b === 0) && bytes[15] === 1) return true;
-  // fe80::/10 (Link-local)
-  if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) return true;
-  // fc00::/7 (Unique Local Address, ULA - covers fc00:: and fd00::)
-  if ((bytes[0] & 0xfe) === 0xfc) return true;
-  // ff00::/8 (Multicast)
-  if (bytes[0] === 0xff) return true;
-  // 2001:db8::/32 (Documentation)
-  if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) return true;
-  // 100::/64 (Discard-only)
-  if (bytes[0] === 0x01 && bytes[1] === 0x00 && bytes.slice(2, 8).every((b) => b === 0)) return true;
-  // 2001:20::/28 (ORCHIDv2)
-  if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x00 && (bytes[3] & 0xf0) === 0x20) return true;
-
-  // IPv4-mapped (::ffff:0:0/96)
-  if (bytes.slice(0, 10).every((b) => b === 0) && bytes[10] === 0xff && bytes[11] === 0xff) {
-    const num = ((bytes[12] << 24) | (bytes[13] << 16) | (bytes[14] << 8) | bytes[15]) >>> 0;
-    return inIpv4RestrictedRange(num);
-  }
-  // IPv4-compatible (::0:0/96)
-  if (bytes.slice(0, 12).every((b) => b === 0)) {
-    const num = ((bytes[12] << 24) | (bytes[13] << 16) | (bytes[14] << 8) | bytes[15]) >>> 0;
-    return inIpv4RestrictedRange(num);
-  }
-  // NAT64 (64:ff9b::/96)
-  if (
-    bytes[0] === 0x00 &&
-    bytes[1] === 0x64 &&
-    bytes[2] === 0xff &&
-    bytes[3] === 0x9b &&
-    bytes.slice(4, 12).every((b) => b === 0)
-  ) {
-    const num = ((bytes[12] << 24) | (bytes[13] << 16) | (bytes[14] << 8) | bytes[15]) >>> 0;
-    return inIpv4RestrictedRange(num);
-  }
-  // 6to4 (2002::/16)
-  if (bytes[0] === 0x20 && bytes[1] === 0x02) {
-    const num = ((bytes[2] << 24) | (bytes[3] << 16) | (bytes[4] << 8) | bytes[5]) >>> 0;
-    return inIpv4RestrictedRange(num);
-  }
-
-  return false;
-}
-
-/**
- * Determines whether an IP address (IPv4 or IPv6) is private, loopback, link-local,
- * multicast, unspecified, reserved, or metadata.
- */
-export function isIpPrivateOrRestricted(rawIp: string): boolean {
-  const ip = rawIp.trim();
-  const v4Num = parseIpv4ToNumber(ip);
-  if (v4Num !== null) {
-    return inIpv4RestrictedRange(v4Num);
-  }
-
-  const v6Bytes = parseIpv6Bytes(ip);
-  if (v6Bytes !== null) {
-    return inIpv6RestrictedRange(v6Bytes);
-  }
-
-  // If not recognized as valid IPv4 or IPv6, treat as restricted/untrusted
-  return true;
-}
-
-/**
- * Checks if a hostname or IP targets known cloud metadata services.
- * Cloud metadata endpoints must be blocked unconditionally.
- */
-export function isCloudMetadataTarget(hostnameOrIp: string): boolean {
-  const target = hostnameOrIp.trim().toLowerCase();
-  if (
-    target === "169.254.169.254" ||
-    target === "169.254.170.2" ||
-    target === "100.100.100.200" ||
-    target === "fd00:ec2::254" ||
-    target === "metadata.google.internal" ||
-    target === "metadata" ||
-    target === "instance-data"
-  ) {
-    return true;
-  }
-
-  const v4Num = parseIpv4ToNumber(target);
-  if (v4Num !== null) {
-    // 169.254.169.254 = 0xa9fea9fe (2852039166)
-    // 169.254.170.2 = 0xa9feaa02 (2852039170)
-    // 100.100.100.200 = 0x646464c8 (1684300999)
-    if (v4Num === 0xa9fea9fe || v4Num === 0xa9feaa02 || v4Num === 0x646464c8) {
-      return true;
-    }
-  }
-
-  const v6Bytes = parseIpv6Bytes(target);
-  if (v6Bytes !== null) {
-    // fd00:ec2::254: bytes 0..1 are 0xfd, 0x00, bytes 2..3 are 0x0e, 0xc2, byte 14 is 0x02, byte 15 is 0x54
-    if (
-      v6Bytes[0] === 0xfd &&
-      v6Bytes[1] === 0x00 &&
-      v6Bytes[2] === 0x0e &&
-      v6Bytes[3] === 0xc2 &&
-      v6Bytes.slice(4, 14).every((b) => b === 0) &&
-      v6Bytes[14] === 0x02 &&
-      v6Bytes[15] === 0x54
-    ) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-/**
- * Checks if a hostname is an internal, local, or reserved domain name.
- */
-export function isInternalHostname(hostname: string, allowPrivate = false): boolean {
-  const host = hostname.trim().toLowerCase();
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (
-    host.endsWith(".local") ||
-    host.endsWith(".internal") ||
-    host.endsWith(".docker.internal") ||
-    host.endsWith(".docker") ||
-    host.endsWith(".corp") ||
-    host.endsWith(".lan") ||
-    host.endsWith(".home") ||
-    host.endsWith(".priv") ||
-    host.endsWith(".intranet") ||
-    host.endsWith(".invalid") ||
-    host.endsWith(".onion") ||
-    host.endsWith(".arpa")
-  ) {
-    return true;
-  }
-  if (isCloudMetadataTarget(host)) return true;
-
-  // Internal container service hostnames are always blocked from target scanning
-  const internalContainerNames = [
-    "postgres",
-    "ai_qa_postgres",
-    "backend",
-    "ai_qa_backend",
-    "dashboard",
-    "ai_qa_dashboard",
-    "database",
-    "db",
-  ];
-  if (internalContainerNames.includes(host)) {
-    return true;
-  }
-
-  // Single-label hostnames without dot (e.g. "admin", "router", "backend") are internal unless private targets allowed
-  if (!host.includes(".") && !allowPrivate) {
-    return true;
-  }
-
-  return false;
 }
 
 /**
@@ -597,7 +270,7 @@ export function attachUrlGuardToPage(page: Page): void {
         return route.abort("blockedbyclient");
       }
     })
-    .catch(() => {});
+    .catch(() => { });
 
   // 2. Intercept response redirects
   page.on("response", async (response) => {
@@ -610,10 +283,10 @@ export function attachUrlGuardToPage(page: Page): void {
           const check = await validateTargetUrl(resolvedUrl);
           if (!check.valid) {
             console.error(`[urlGuard] Blocked redirect to prohibited URL: ${resolvedUrl}`);
-            await page.close().catch(() => {});
+            await page.close().catch(() => { });
           }
         } catch {
-          await page.close().catch(() => {});
+          await page.close().catch(() => { });
         }
       }
     }

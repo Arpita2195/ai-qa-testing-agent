@@ -14,6 +14,7 @@ import {
 } from "../services/runner";
 import { writeRunReport } from "../services/runReport";
 import { assertProjectAccess } from "../services/authService";
+import { logAuditEvent } from "../services/auditLogger";
 
 const runBodySchema = z.object({
   include_non_approved: z.boolean().default(false),
@@ -127,6 +128,52 @@ const runRoutes: FastifyPluginAsync = async (fastify) => {
         return reply.code(404).send({ error: "Project not found" });
       }
 
+      if (body.data.test_case_id) {
+        const tcRes = await pool.query<TestCaseRow>(
+          `SELECT id, title, steps, review_status FROM test_cases
+           WHERE project_id = $1 AND id = $2`,
+          [project.id, body.data.test_case_id],
+        );
+        const targetTc = tcRes.rows[0];
+        if (!targetTc) {
+          return reply.code(404).send({ error: "Test case not found" });
+        }
+        if (targetTc.review_status !== "approved") {
+          await logAuditEvent({
+            actorId: request.user?.id,
+            action: "TEST_RUN_BLOCKED_UNAPPROVED",
+            projectId: project.id,
+            targetResource: targetTc.id,
+            outcome: "denied",
+            details: { reviewStatus: targetTc.review_status },
+            ipAddress: request.ip,
+          });
+          return reply.code(403).send({
+            error:
+              targetTc.review_status === "rejected"
+                ? "Cannot execute rejected test case. Approval by a QA Manager is required."
+                : "Cannot execute pending test case. Human approval by a QA Manager is required before execution.",
+            code: "APPROVAL_REQUIRED",
+            review_status: targetTc.review_status,
+          });
+        }
+      }
+
+      const allowNonApprovedOverride = Boolean(body.data.include_non_approved && !body.data.test_case_id);
+      if (allowNonApprovedOverride) {
+        if (request.user) {
+          await assertProjectAccess(request.user, project.id, "qa_manager");
+        }
+        await logAuditEvent({
+          actorId: request.user?.id,
+          action: "NON_APPROVED_RUN_OVERRIDE",
+          projectId: project.id,
+          outcome: "success",
+          details: { includeNonApproved: true, note: "Excludes rejected test cases" },
+          ipAddress: request.ip,
+        });
+      }
+
       const runResult = await pool.query<TestRunRow>(
         `INSERT INTO test_runs
            (id, project_id, status, started_at, run_type, commit_sha, build_id, branch, environment, trigger_source)
@@ -150,14 +197,15 @@ const runRoutes: FastifyPluginAsync = async (fastify) => {
       const testCasesResult = body.data.test_case_id
         ? await pool.query<TestCaseRow>(
             `SELECT id, title, steps, review_status FROM test_cases
-             WHERE project_id = $1 AND id = $2`,
+             WHERE project_id = $1 AND id = $2 AND review_status = 'approved'`,
             [project.id, body.data.test_case_id],
           )
         : await pool.query<TestCaseRow>(
             `SELECT id, title, steps, review_status FROM test_cases
-             WHERE project_id = $1 AND ($2::boolean OR review_status = 'approved')
+             WHERE project_id = $1
+               AND (review_status = 'approved' OR ($2::boolean AND review_status != 'rejected'))
              ORDER BY created_at ASC`,
-            [project.id, body.data.include_non_approved],
+            [project.id, allowNonApprovedOverride],
           );
       const results: TestResultRow[] = [];
 
@@ -165,8 +213,7 @@ const runRoutes: FastifyPluginAsync = async (fastify) => {
         const resultId = randomUUID();
         const shouldRun =
           testCase.review_status === "approved" ||
-          body.data.include_non_approved ||
-          Boolean(body.data.test_case_id);
+          (allowNonApprovedOverride && testCase.review_status !== "rejected");
 
         const execution = shouldRun
           ? await runTestCase(project.base_url, testCase.steps, { runId: run.id, resultId }, { projectId: project.id })

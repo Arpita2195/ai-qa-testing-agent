@@ -34,7 +34,7 @@ import {
   compactRequirementText,
   compactPageDataForPrompt,
 } from "../services/ai/promptOptimizer";
-import { callGemini } from "../services/generator";
+import { invokeAIProvider } from "../services/generator";
 import { recordAiUsage } from "../services/observability/metricsService";
 import type { PageElement } from "../services/pageReader";
 
@@ -739,10 +739,10 @@ describe("Stage 3D: AI Cost and Performance Optimization", () => {
   });
 
   // =========================================================================
-  // 6. End-to-End Optimization Pipeline in callGemini
+  // 6. End-to-End Optimization Pipeline in invokeAIProvider
   // =========================================================================
   describe("6. End-to-End AI Optimization Pipeline in Generator", () => {
-    it("callGemini serves identical subsequent prompts from cache with zero duplicate provider calls", async () => {
+    it("invokeAIProvider serves identical subsequent prompts from cache with zero duplicate provider calls", async () => {
       const prompt = `Return a JSON array of test cases: [{"title":"Cart item test","description":"desc","steps":["goto /cart"],"expected_result":"Cart loaded"}]`;
 
       const { getAIProviderForProject } = await import("../services/ai/providerFactory");
@@ -771,8 +771,8 @@ describe("Stage 3D: AI Cost and Performance Optimization", () => {
         estimatedCostUsd: 0.000027,
       });
 
-      // callGemini should serve the cached response without invoking GoogleGenAI
-      const output = await callGemini(prompt, { projectId: testProjectIdA });
+      // invokeAIProvider should serve the cached response without invoking provider
+      const output = await invokeAIProvider(prompt, { projectId: testProjectIdA });
       expect(output).toBe('[{"title":"Cached Cart item test"}]');
 
       // Check cache stats incremented hit
@@ -780,7 +780,7 @@ describe("Stage 3D: AI Cost and Performance Optimization", () => {
       expect(stats.totalHits).toBe(1);
     });
 
-    it("callGemini is blocked before provider invocation when project budget is exceeded", async () => {
+    it("invokeAIProvider is blocked before provider invocation when project budget is exceeded", async () => {
       // Set cap to $0.0001
       await updateProjectAiBudgetLimits(testProjectIdA, {
         usageLimitPeriod: "monthly",
@@ -795,7 +795,7 @@ describe("Stage 3D: AI Cost and Performance Optimization", () => {
       );
 
       const prompt = "Fresh prompt that misses cache";
-      await expect(callGemini(prompt, { projectId: testProjectIdA })).rejects.toMatchObject({
+      await expect(invokeAIProvider(prompt, { projectId: testProjectIdA })).rejects.toMatchObject({
         code: "BUDGET_EXCEEDED",
         statusCode: 429,
         retryable: false,

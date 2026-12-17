@@ -375,6 +375,49 @@ const mobileRoutes: FastifyPluginAsync = async (fastify) => {
             error: `Mobile DSL validation failed: ${val.errors.join("; ")}`,
           });
         }
+      } else if (body.data.test_case_id) {
+        const tcStatusRes = await pool.query<{ id: string; review_status: string }>(
+          "SELECT id, review_status FROM test_cases WHERE project_id = $1 AND id = $2",
+          [project.id, body.data.test_case_id],
+        );
+        const targetTc = tcStatusRes.rows[0];
+        if (!targetTc) {
+          return reply.code(404).send({ error: "Test case not found" });
+        }
+        if (targetTc.review_status !== "approved") {
+          await logAuditEvent({
+            actorId: request.user?.id,
+            action: "MOBILE_TEST_RUN_BLOCKED_UNAPPROVED",
+            projectId: project.id,
+            targetResource: targetTc.id,
+            outcome: "denied",
+            details: { reviewStatus: targetTc.review_status },
+            ipAddress: request.ip,
+          });
+          return reply.code(403).send({
+            error:
+              targetTc.review_status === "rejected"
+                ? "Cannot execute rejected mobile test case. Approval by a QA Manager is required."
+                : "Cannot execute pending mobile test case. Approval by a QA Manager is required before running.",
+            code: "APPROVAL_REQUIRED",
+            review_status: targetTc.review_status,
+          });
+        }
+      }
+
+      const allowNonApprovedOverride = Boolean(body.data.include_non_approved && !body.data.test_case_id && !body.data.steps?.length);
+      if (allowNonApprovedOverride) {
+        if (request.user) {
+          await assertProjectAccess(request.user, project.id, "qa_manager");
+        }
+        await logAuditEvent({
+          actorId: request.user?.id,
+          action: "NON_APPROVED_MOBILE_RUN_OVERRIDE",
+          projectId: project.id,
+          outcome: "success",
+          details: { includeNonApproved: true, note: "Excludes rejected test cases" },
+          ipAddress: request.ip,
+        });
       }
 
       const runId = randomUUID();
@@ -412,7 +455,7 @@ const mobileRoutes: FastifyPluginAsync = async (fastify) => {
             runId,
             projectId: project.id,
             testCaseId: body.data.test_case_id,
-            includeNonApproved: body.data.include_non_approved,
+            includeNonApproved: allowNonApprovedOverride,
             appPackage: body.data.app_package,
             appActivity: body.data.app_activity,
             deviceUdid: deviceConfiguration.udid,
@@ -488,9 +531,10 @@ const mobileRoutes: FastifyPluginAsync = async (fastify) => {
                   tca.mobile_steps, tca.app_package, tca.app_activity
            FROM test_cases tc
            LEFT JOIN test_case_automations tca ON tca.test_case_id = tc.id
-           WHERE tc.project_id = $1 AND ($2::boolean OR tc.review_status = 'approved')
+           WHERE tc.project_id = $1
+             AND (tc.review_status = 'approved' OR ($2::boolean AND tc.review_status != 'rejected'))
            ORDER BY tc.created_at ASC`,
-          [project.id, Boolean(body.data.include_non_approved)],
+          [project.id, allowNonApprovedOverride],
         );
         testCases = tcRes.rows;
       }
@@ -519,8 +563,7 @@ const mobileRoutes: FastifyPluginAsync = async (fastify) => {
         const resultId = randomUUID();
         const shouldRun =
           tc.review_status === "approved" ||
-          body.data.include_non_approved ||
-          Boolean(body.data.test_case_id);
+          (allowNonApprovedOverride && tc.review_status !== "rejected");
 
         const effectiveSteps =
           tc.mobile_steps && tc.mobile_steps.length > 0

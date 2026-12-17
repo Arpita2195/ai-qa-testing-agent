@@ -1,6 +1,6 @@
 import OpenAI from "openai";
 import { env } from "../../config/env";
-import { calculateEstimatedCostUsd } from "./pricing";
+import { calculateDetailedCostUsd } from "./pricing";
 import {
   type AIProvider,
   type AIProviderType,
@@ -152,11 +152,16 @@ export class OpenAIProvider implements AIProvider {
       // Extract usage metadata if available
       let promptTokens: number;
       let completionTokens: number;
+      let cachedTokens = 0;
       let isUsageEstimated = false;
 
       if (response.usage && typeof response.usage.prompt_tokens === "number") {
         promptTokens = response.usage.prompt_tokens;
         completionTokens = response.usage.completion_tokens ?? Math.ceil(text.length / 4);
+        cachedTokens =
+          typeof (response.usage as any).prompt_tokens_details?.cached_tokens === "number"
+            ? (response.usage as any).prompt_tokens_details.cached_tokens
+            : 0;
       } else {
         promptTokens = Math.ceil((options.prompt.length + (options.systemInstruction?.length || 0)) / 4);
         completionTokens = Math.ceil(text.length / 4);
@@ -164,14 +169,22 @@ export class OpenAIProvider implements AIProvider {
       }
 
       const totalTokens = promptTokens + completionTokens;
-      const estimatedCostUsd = calculateEstimatedCostUsd(model, promptTokens, completionTokens, "openai");
+      const detailedCost = calculateDetailedCostUsd({
+        model,
+        promptTokens,
+        completionTokens,
+        cachedTokens,
+        provider: "openai",
+      });
 
       return {
         text,
         promptTokens,
         completionTokens,
+        cachedTokens,
         totalTokens,
-        estimatedCostUsd,
+        estimatedCostUsd: detailedCost.estimatedCostUsd,
+        pricingKnown: detailedCost.pricingKnown,
         model,
         provider: "openai",
         durationMs,

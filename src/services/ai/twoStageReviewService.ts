@@ -1,9 +1,11 @@
 import crypto from "node:crypto";
-import Groq from "groq-sdk";
 import { pool } from "../../config/db";
 import { env } from "../../config/env";
 import { redactSecrets } from "../runner";
 import { calculateEstimatedCostUsd } from "./pricing";
+import { getAIProvider } from "./providerFactory";
+import { AIProviderError, type AIProvider, type AIProviderType } from "./types";
+import { generateAiCacheKey, getAiResponseCache, setAiResponseCache } from "./aiCacheService";
 import {
   reserveAiBudget,
   reconcileAiBudgetReservation,
@@ -20,10 +22,15 @@ import {
   candidateTestCaseSchema,
   groqReviewOutputSchema,
 } from "./twoStageReviewSchemas";
-import { getDecryptedProjectAiConfig } from "./projectAiConfigService";
+import {
+  getDecryptedProjectAiConfig,
+  getDefaultReviewModelForProvider,
+  getEnvApiKeyForProvider,
+} from "./projectAiConfigService";
 import type { PageData, ScrapedPage, PageElement } from "../pageReader";
 import { StateTransitionEvidenceRow } from "./stateTransitionTypes";
 import { validateCandidateSemanticEvidence } from "./semanticEvidenceValidator";
+import { validateStepsAgainstEvidence } from "./stepEvidenceValidator";
 
 export interface EvidenceContext {
   source: "crawler_dom" | "requirements_doc";
@@ -54,6 +61,66 @@ export interface ReviewBatchInput {
   }>;
   evidence: EvidenceContext;
   actorId?: string;
+  reviewerProviderInstance?: AIProvider;
+  skipCache?: boolean;
+}
+
+function buildFallbackReviewResult(params: {
+  candidate: CandidateTestCase;
+  evidenceSource: "crawler_dom" | "requirements_doc";
+  preAudit?: { valid: boolean; invalidSteps: string[] };
+  semanticValidation?: SemanticValidation;
+  reviewStatus: "skipped" | "incomplete";
+  verdict: "skipped" | "error";
+  reviewerProvider: AIProviderType;
+  reviewerModel: string;
+  reason: string;
+  reviewError?: string;
+  extraIssues?: string[];
+  unsupportedSuggestions?: string[];
+  fallbackToPrimary?: boolean;
+}): ReviewedCandidateResult {
+  const { candidate: c, preAudit, semanticValidation: sem } = params;
+  const issues = params.extraIssues ?? preAudit?.invalidSteps ?? [];
+
+  return {
+    candidate_id: c.candidate_id,
+    title: c.title,
+    description: c.description,
+    steps: c.steps,
+    expected_result: c.expected_result,
+    category: c.category,
+    priority: c.priority,
+    scenario_id: c.scenario_id,
+    functionality_id: c.functionality_id,
+    preconditions: c.preconditions,
+    test_data: c.test_data,
+    ai_review_metadata: {
+      review_status: params.reviewStatus,
+      reviewer_provider: params.reviewerProvider,
+      reviewer_model: params.reviewerModel,
+      reviewed_at: new Date().toISOString(),
+      verdict: params.verdict,
+      issues,
+      reason: params.reason,
+      ...(params.reviewError ? { review_error: params.reviewError } : {}),
+      corrections_applied: false,
+      ...(params.fallbackToPrimary !== undefined ? { fallback_to_primary: params.fallbackToPrimary } : {}),
+      evidence_validation: preAudit
+        ? {
+            source: params.evidenceSource,
+            valid: preAudit.valid,
+            invalid_steps: preAudit.invalidSteps,
+            unsupported_suggestions: params.unsupportedSuggestions ?? [],
+          }
+        : undefined,
+      semantic_validation: sem
+        ? params.reviewStatus === "incomplete"
+          ? { ...sem, support_level: "review_incomplete" }
+          : sem
+        : undefined,
+    },
+  };
 }
 
 export interface ReviewedCandidateResult {
@@ -72,83 +139,87 @@ export interface ReviewedCandidateResult {
 }
 
 /**
- * Validates browser automation steps against crawler DOM evidence.
- * Ensures selectors exist, actions match element types, and asserted text is present on the page.
+ * Validates browser automation steps against crawler DOM evidence and observed state transitions.
+ * Ensures selectors exist, actions match element types, and assertions are supported by pre/post-action evidence.
  */
 export function validateStepsAgainstDomEvidence(
   steps: string[],
   evidence: EvidenceContext,
+  category?: string,
+): { valid: boolean; invalidSteps: string[] } {
+  const result = validateStepsAgainstEvidence({
+    steps,
+    pageData: evidence.page,
+    pagePath: evidence.pagePath,
+    appName: evidence.appName,
+    elements: evidence.elements || evidence.page?.elements,
+    visibleText: evidence.visibleText,
+    transitions: evidence.transitions,
+    destinationPages: evidence.pages,
+    category,
+  });
+
+  return {
+    valid: result.valid,
+    invalidSteps: result.invalidSteps,
+  };
+}
+
+function validateRequirementsCorrection(
+  correctedSteps: string[],
+  correctedExpectedResult: string,
+  evidence: EvidenceContext,
 ): { valid: boolean; invalidSteps: string[] } {
   const invalidSteps: string[] = [];
-  const elements = evidence.elements || evidence.page?.elements || [];
-  const selectors = new Set(elements.map((el) => el.selector));
+  if (!correctedSteps || correctedSteps.length === 0) {
+    return { valid: false, invalidSteps: ["Corrected steps list cannot be empty"] };
+  }
 
-  const pagePath = evidence.pagePath || (evidence.page ? ("path" in evidence.page ? evidence.page.path : "") : "");
-  const pageHeadings = evidence.page && "headings" in evidence.page ? evidence.page.headings : [];
-  const visibleTextList = evidence.visibleText || [
-    ...pageHeadings,
-    evidence.page?.title || "",
-    ...elements.map((el) => el.text || ""),
-  ].filter(Boolean);
+  const dslPattern =
+    /^(goto|click|fill|select|check|uncheck|expect text|expect visible|expect not visible|expect invalid)\b/i;
+  const usesDsl = correctedSteps.some((s) => dslPattern.test(s.trim()));
 
-  for (const [idx, rawStep] of steps.entries()) {
+  for (const [idx, rawStep] of correctedSteps.entries()) {
     const step = rawStep.trim();
-    if (step.startsWith("goto ")) {
-      const path = step.slice("goto ".length).trim();
-      if (!path.startsWith("/")) {
-        invalidSteps.push(`Step ${idx + 1}: goto path must start with "/"`);
-      } else if (pagePath && path !== pagePath) {
-        invalidSteps.push(`Step ${idx + 1}: goto path "${path}" does not match page "${pagePath}"`);
-      }
+    if (!step) {
+      invalidSteps.push(`Step ${idx + 1}: corrected step is empty`);
       continue;
     }
-
-    if (step.startsWith("click ")) {
-      const selector = step.slice("click ".length).trim();
-      if (!selectors.has(selector)) {
-        invalidSteps.push(`Step ${idx + 1}: click selector "${selector}" was not found in crawler evidence`);
-      }
-      continue;
+    if (/submitted without errors|works properly|functions as expected/i.test(step)) {
+      invalidSteps.push(`Step ${idx + 1}: vague assertion "${step}" is not allowed`);
     }
+  }
 
-    if (step.startsWith("fill ")) {
-      const rest = step.slice("fill ".length);
-      const sep = rest.indexOf("|");
-      if (sep === -1) {
-        invalidSteps.push(`Step ${idx + 1}: fill step is missing delimiter ("|")`);
-        continue;
-      }
-      const selector = rest.slice(0, sep).trim();
-      if (!selectors.has(selector)) {
-        invalidSteps.push(`Step ${idx + 1}: fill selector "${selector}" was not found in crawler evidence`);
-      }
-      continue;
+  if (usesDsl) {
+    const dslCheck = validateStepsAgainstEvidence({
+      steps: correctedSteps,
+      pageData: evidence.page,
+      pagePath: evidence.pagePath,
+      appName: evidence.appName || "Application",
+      elements: evidence.elements || evidence.page?.elements || [],
+      visibleText: evidence.visibleText,
+      transitions: evidence.transitions,
+      destinationPages: evidence.pages,
+    });
+    if ((evidence.elements && evidence.elements.length > 0) || (evidence.page?.elements && evidence.page.elements.length > 0)) {
+      invalidSteps.push(...dslCheck.invalidSteps);
+    } else {
+      invalidSteps.push(
+        ...dslCheck.issues
+          .filter((i) => i.kind === "syntax" || i.kind === "assertion")
+          .map((i) => i.message),
+      );
     }
+  }
 
-    if (step.startsWith("expect text ")) {
-      const text = step.slice("expect text ".length).trim();
-      if (!text) {
-        invalidSteps.push(`Step ${idx + 1}: expect text is empty`);
-        continue;
-      }
-      const lowerText = text.toLowerCase();
-      const appNameLower = (evidence.appName || "StockFlow").toLowerCase();
-      if (lowerText === "stockflow" || lowerText === appNameLower) {
-        invalidSteps.push(`Step ${idx + 1}: generic app name assertion "${text}" is not allowed`);
-        continue;
-      }
-      if (visibleTextList.length > 0 && !visibleTextList.some((vt) => vt.toLowerCase().includes(lowerText))) {
-        invalidSteps.push(`Step ${idx + 1}: expect text "${text}" is not present in visible page text`);
-      }
-      continue;
-    }
-
-    invalidSteps.push(`Step ${idx + 1}: unsupported step format "${step}"`);
+  const expTrimmed = correctedExpectedResult.trim();
+  if (!expTrimmed || /submitted without errors|works properly/i.test(expTrimmed)) {
+    invalidSteps.push(`Corrected expected_result "${correctedExpectedResult}" is vague or empty`);
   }
 
   return {
     valid: invalidSteps.length === 0,
-    invalidSteps,
+    invalidSteps: Array.from(new Set(invalidSteps)),
   };
 }
 
@@ -200,8 +271,14 @@ AUDIT CRITERIA:
    - "goto /path"
    - "click <css selector>"
    - "fill <css selector> | <value>"
+   - "select <css selector> | <option>"
+   - "check <css selector>"
+   - "uncheck <css selector>"
    - "expect text <specific visible text>"
-3. Assertion Strength: Reject vague assertions ("submitted without errors", generic app names like "${evidence.appName || "StockFlow"}"). Require specific state assertions.
+   - "expect visible <css selector>"
+   - "expect not visible <css selector>"
+   - "expect invalid <css selector>"
+3. Assertion Strength: Reject vague assertions ("submitted without errors", generic app names like "${evidence.appName || "Application"}"). Require specific state assertions.
 4. Completeness & Gaps: Identify missing negative, boundary, or edge-case tests.
 5. Anti-Hallucination Mandate: Do NOT invent application features, selectors, or behaviors that are not supported by the evidence. Any proposed missing scenario MUST include an evidence_anchor.
 6. Evidence Support Mandate: Test case assertions MUST be supported by observed destination state or transitions. An action cannot be assumed to succeed if observed transition outcome is unverified or error. A redirect alone does NOT prove login. Observed positive transitions do NOT prove negative or edge behavior.
@@ -244,15 +321,25 @@ You MUST respond with valid JSON matching this schema:
       type: el.type,
       name: el.name,
       placeholder: el.placeholder,
+      label: el.label,
+      role: el.role,
+      required: el.required,
+      href: el.href,
+      validation: el.validation,
+      options: el.options?.slice(0, 20),
     }));
     const pageHeadings = evidence.page && "headings" in evidence.page ? evidence.page.headings : [];
+    const pageBodyText =
+      evidence.page && "text" in evidence.page && evidence.page.text
+        ? evidence.page.text.trim().slice(0, 1500)
+        : "";
     evidenceSection = `SOURCE: Crawled DOM Evidence
 Feature/Page: ${evidence.functionalityName || evidence.pagePath || "Application Page"}
 Path: ${evidence.pagePath || ""}
 Available Page Elements:
 ${JSON.stringify(elements, null, 2)}
 Visible Page Headings/Texts:
-${JSON.stringify(evidence.visibleText || pageHeadings, null, 2)}`;
+${JSON.stringify(evidence.visibleText || pageHeadings, null, 2)}${pageBodyText ? `\nVisible Page Body Text Excerpt:\n${JSON.stringify(pageBodyText)}` : ""}`;
 
     if (evidence.transitions && evidence.transitions.length > 0) {
       const sanitizedTransitions = evidence.transitions.slice(0, 10).map((t) => ({
@@ -320,7 +407,7 @@ export async function reviewCandidateBatch(
   const preAuditMap = new Map<string, { valid: boolean; invalidSteps: string[] }>();
   if (evidence.source === "crawler_dom") {
     for (const c of candidates) {
-      const audit = validateStepsAgainstDomEvidence(c.steps, evidence);
+      const audit = validateStepsAgainstDomEvidence(c.steps, evidence, c.category);
       preAuditMap.set(c.candidate_id, audit);
     }
   }
@@ -335,242 +422,251 @@ export async function reviewCandidateBatch(
   // 3. Check project AI configuration to verify two_stage_review_enabled
   const config = await getDecryptedProjectAiConfig(projectId);
   const twoStageEnabled = Boolean(config?.twoStageReviewEnabled);
+  const reviewProvider: AIProviderType = config?.reviewProvider || "groq";
+  const reviewModel = config?.reviewModel?.trim() || getDefaultReviewModelForProvider(reviewProvider);
 
-  // If two-stage review is not enabled, mark as skipped and return Gemini candidates
+  // If two-stage review is not enabled, mark as skipped and return primary candidates
   if (!twoStageEnabled) {
-    return candidates.map((c) => {
-      const audit = preAuditMap.get(c.candidate_id);
-      const sem = semanticValidationMap.get(c.candidate_id);
-      return {
-        candidate_id: c.candidate_id,
-        title: c.title,
-        description: c.description,
-        steps: c.steps,
-        expected_result: c.expected_result,
-        category: c.category,
-        priority: c.priority,
-        scenario_id: c.scenario_id,
-        functionality_id: c.functionality_id,
-        preconditions: c.preconditions,
-        test_data: c.test_data,
-        ai_review_metadata: {
-          review_status: "skipped",
-          reviewer_provider: "groq",
-          reviewer_model: config?.reviewModel || "openai/gpt-oss-120b",
-          reviewed_at: new Date().toISOString(),
-          verdict: "skipped",
-          issues: audit?.invalidSteps || [],
-          reason: "Two-stage AI review is not enabled for this project",
-          corrections_applied: false,
-          evidence_validation: audit
-            ? {
-                source: evidence.source,
-                valid: audit.valid,
-                invalid_steps: audit.invalidSteps,
-                unsupported_suggestions: [],
-              }
-            : undefined,
-          semantic_validation: sem,
-        },
-      };
-    });
+    return candidates.map((c) =>
+      buildFallbackReviewResult({
+        candidate: c,
+        evidenceSource: evidence.source,
+        preAudit: preAuditMap.get(c.candidate_id),
+        semanticValidation: semanticValidationMap.get(c.candidate_id),
+        reviewStatus: "skipped",
+        verdict: "skipped",
+        reviewerProvider: reviewProvider,
+        reviewerModel: reviewModel,
+        reason: "Two-stage AI review is not enabled for this project",
+      }),
+    );
   }
 
-  // 4. Resolve Groq reviewer API key
-  const reviewerApiKey = config?.reviewerApiKey || process.env.GROQ_API_KEY || env.GROQ_API_KEY;
-  const reviewModel = config?.reviewModel || "openai/gpt-oss-120b";
+  // 4. Resolve configured reviewer provider & credentials (no silent provider fallback)
+  const reviewerApiKey =
+    reviewProvider === "ollama"
+      ? undefined
+      : config?.reviewerApiKey || getEnvApiKeyForProvider(reviewProvider);
+  const reviewBaseUrl =
+    reviewProvider === "ollama"
+      ? config?.reviewBaseUrl || process.env.OLLAMA_BASE_URL || env.OLLAMA_BASE_URL || "http://127.0.0.1:11434"
+      : undefined;
 
-  if (!reviewerApiKey) {
-    // If no Groq API key is configured, fallback safely to primary output with 'incomplete' status
-    return candidates.map((c) => {
-      const audit = preAuditMap.get(c.candidate_id);
-      const sem = semanticValidationMap.get(c.candidate_id);
-      return {
-        candidate_id: c.candidate_id,
-        title: c.title,
-        description: c.description,
-        steps: c.steps,
-        expected_result: c.expected_result,
-        category: c.category,
-        priority: c.priority,
-        scenario_id: c.scenario_id,
-        functionality_id: c.functionality_id,
-        preconditions: c.preconditions,
-        test_data: c.test_data,
-        ai_review_metadata: {
-          review_status: "incomplete",
-          reviewer_provider: "groq",
-          reviewer_model: reviewModel,
-          reviewed_at: new Date().toISOString(),
-          verdict: "skipped",
-          issues: audit?.invalidSteps || [],
-          reason: "Groq reviewer API key is not configured",
-          review_error: "Missing Groq credentials",
-          corrections_applied: false,
-          fallback_to_primary: true,
-          evidence_validation: audit
-            ? {
-                source: evidence.source,
-                valid: audit.valid,
-                invalid_steps: audit.invalidSteps,
-                unsupported_suggestions: [],
-              }
-            : undefined,
-          semantic_validation: sem
-            ? {
-                ...sem,
-                support_level: "review_incomplete",
-              }
-            : undefined,
-        },
-      };
-    });
+  if (!input.reviewerProviderInstance && reviewProvider !== "ollama" && !reviewerApiKey) {
+    return candidates.map((c) =>
+      buildFallbackReviewResult({
+        candidate: c,
+        evidenceSource: evidence.source,
+        preAudit: preAuditMap.get(c.candidate_id),
+        semanticValidation: semanticValidationMap.get(c.candidate_id),
+        reviewStatus: "incomplete",
+        verdict: "skipped",
+        reviewerProvider: reviewProvider,
+        reviewerModel: reviewModel,
+        reason: `${reviewProvider} reviewer API key is not configured`,
+        reviewError: `Missing ${reviewProvider} reviewer credentials`,
+        fallbackToPrimary: true,
+      }),
+    );
   }
 
-  // 5. Build prompt and calculate budget reservation
+  // 5. Build prompt and calculate budget reservation via unified provider pricing
   const { systemInstruction, userPrompt } = buildGroqReviewPrompt(candidates, evidence);
   const fullPromptLength = systemInstruction.length + userPrompt.length;
-  // Conservative token estimation: (chars / 4) * 1.25 margin + 4096 max output tokens
   const estimatedPromptTokens = Math.ceil((fullPromptLength / 4) * 1.25);
   const maxOutputTokens = 4096;
   const estimatedTokens = Math.min(estimatedPromptTokens + maxOutputTokens, 12000);
-  const estimatedCostUsd = calculateEstimatedCostUsd(reviewModel, estimatedTokens, 0, "groq");
+  const estimatedCompletionTokens = 1024;
+  const estimatedCostUsd = calculateEstimatedCostUsd(
+    reviewModel,
+    estimatedPromptTokens,
+    estimatedCompletionTokens,
+    reviewProvider,
+  );
 
-  // Reserve budget
-  const reservation = await reserveAiBudget(projectId, {
-    estimatedTokens,
-    estimatedCostUsd,
+  // Check review response cache before reserving budget (when enabled & cacheable)
+  const normalizedReviewPromptForCache = JSON.stringify({
+    systemInstruction,
+    evidence: userPrompt.split("<CANDIDATE_TEST_CASES>")[0],
+    candidates: candidates.map((c) => ({
+      title: c.title,
+      steps: c.steps,
+      expected_result: c.expected_result,
+      category: c.category,
+      priority: c.priority,
+    })),
+  });
+  const reviewCacheKey = generateAiCacheKey({
+    projectId,
+    provider: reviewProvider,
+    model: reviewModel,
     feature: "two_stage_review",
-    actorId,
+    prompt: normalizedReviewPromptForCache,
+    responseFormat: "json",
+    temperature: 0.1,
+    maxOutputTokens,
   });
 
-  const heartbeat = startReservationHeartbeat(reservation.id, reservation.ownerToken, 45000, 300);
+  let reviewerOutput: GroqReviewOutput | null = null;
+  let reviewerError: string | undefined;
 
-  let groqReview: GroqReviewOutput | null = null;
-  let groqError: string | undefined;
+  if (!input.skipCache) {
+    try {
+      const cached = await getAiResponseCache(projectId, reviewCacheKey);
+      if (cached) {
+        const parsedCached = JSON.parse(cached.text);
+        const validatedCached = groqReviewOutputSchema.safeParse(parsedCached);
+        if (validatedCached.success) {
+          reviewerOutput = validatedCached.data;
+        }
+      }
+    } catch {
+      // Cache miss or non-JSON cache entry; proceed cleanly to provider
+    }
+  }
 
-  try {
-    const groqClient = new Groq({
-      apiKey: reviewerApiKey,
-      timeout: 60000,
-    });
-
-    const t0 = Date.now();
-    const chatCompletion = await groqClient.chat.completions.create({
+  if (!reviewerOutput) {
+    const reservation = await reserveAiBudget(projectId, {
+      provider: reviewProvider,
       model: reviewModel,
-      messages: [
-        { role: "system", content: systemInstruction },
-        { role: "user", content: userPrompt },
-      ],
-      response_format: { type: "json_object" },
-      max_tokens: maxOutputTokens,
-      temperature: 0.1,
+      estimatedTokens,
+      estimatedPromptTokens,
+      estimatedCompletionTokens,
+      estimatedCostUsd,
+      feature: "two_stage_review",
+      actorId,
     });
 
-    const durationMs = Date.now() - t0;
-    const responseContent = chatCompletion.choices[0]?.message?.content || "";
-    const promptTokens = chatCompletion.usage?.prompt_tokens ?? estimatedPromptTokens;
-    const completionTokens = chatCompletion.usage?.completion_tokens ?? Math.ceil(responseContent.length / 4);
-    const actualCostUsd = calculateEstimatedCostUsd(reviewModel, promptTokens, completionTokens, "groq");
+    const heartbeat = startReservationHeartbeat(reservation.id, reservation.ownerToken, 45000, 300);
 
-    // Reconcile budget
-    await reconcileAiBudgetReservation(
-      reservation.id,
-      {
+    try {
+      const providerInstance =
+        input.reviewerProviderInstance ??
+        getAIProvider(reviewProvider, {
+          apiKey: reviewerApiKey,
+          model: reviewModel,
+          baseUrl: reviewBaseUrl,
+          timeoutMs: 60000,
+        });
+
+      const genResult = await providerInstance.generateText({
+        systemInstruction,
+        prompt: userPrompt,
+        responseFormat: "json",
+        maxOutputTokens,
+        temperature: 0.1,
+        model: reviewModel,
+      });
+
+      const responseContent = genResult.text || "";
+      const promptTokens = genResult.promptTokens ?? estimatedPromptTokens;
+      const completionTokens = genResult.completionTokens ?? Math.ceil(responseContent.length / 4);
+      const cachedTokens = genResult.cachedTokens ?? 0;
+      const actualCostUsd = calculateEstimatedCostUsd(
+        reviewModel,
         promptTokens,
         completionTokens,
-        estimatedCostUsd: actualCostUsd,
-        model: reviewModel,
-        provider: "groq",
-        feature: "two_stage_review",
-        durationMs,
-        createdBy: actorId,
-      },
-      reservation.ownerToken,
-    );
+        reviewProvider,
+        cachedTokens,
+      );
 
-    // Validate structured response
-    let parsedRaw: unknown;
-    try {
-      parsedRaw = JSON.parse(responseContent);
-    } catch {
-      throw new Error("Groq returned invalid JSON in review response");
-    }
-
-    const validated = groqReviewOutputSchema.safeParse(parsedRaw);
-    if (!validated.success) {
-      throw new Error(`Groq review output schema validation failed: ${validated.error.issues.map((i) => i.message).join(", ")}`);
-    }
-
-    groqReview = validated.data;
-  } catch (err) {
-    const rawError = err instanceof Error ? err.message : String(err);
-    groqError = redactSecrets(rawError);
-    if (isConfirmedProviderFailure(err)) {
-      await releaseAiBudgetReservation(reservation.id, reservation.ownerToken);
-    } else {
-      await markReservationUncertain(reservation.id, groqError, reservation.ownerToken);
-    }
-  } finally {
-    heartbeat.stop();
-  }
-
-  // 6. Handle Groq failure / timeout fallback
-  if (!groqReview) {
-    return candidates.map((c) => {
-      const audit = preAuditMap.get(c.candidate_id);
-      const sem = semanticValidationMap.get(c.candidate_id);
-      return {
-        candidate_id: c.candidate_id,
-        title: c.title,
-        description: c.description,
-        steps: c.steps,
-        expected_result: c.expected_result,
-        category: c.category,
-        priority: c.priority,
-        scenario_id: c.scenario_id,
-        functionality_id: c.functionality_id,
-        preconditions: c.preconditions,
-        test_data: c.test_data,
-        ai_review_metadata: {
-          review_status: "incomplete",
-          reviewer_provider: "groq",
-          reviewer_model: reviewModel,
-          reviewed_at: new Date().toISOString(),
-          verdict: "error",
-          issues: audit?.invalidSteps || [],
-          reason: "Independent Groq review failed or timed out",
-          review_error: groqError || "Unknown Groq error",
-          corrections_applied: false,
-          fallback_to_primary: true,
-          evidence_validation: audit
-            ? {
-                source: evidence.source,
-                valid: audit.valid,
-                invalid_steps: audit.invalidSteps,
-                unsupported_suggestions: [],
-              }
-            : undefined,
-          semantic_validation: sem
-            ? {
-                ...sem,
-                support_level: "review_incomplete",
-              }
-            : undefined,
+      // Reconcile budget and log separate two_stage_review telemetry under actual provider/model
+      await reconcileAiBudgetReservation(
+        reservation.id,
+        {
+          promptTokens,
+          completionTokens,
+          cachedTokens,
+          estimatedCostUsd: actualCostUsd,
+          model: reviewModel,
+          provider: reviewProvider,
+          feature: "two_stage_review",
+          durationMs: genResult.durationMs || 0,
+          createdBy: actorId,
         },
-      };
-    });
+        reservation.ownerToken,
+      );
+
+      let parsedRaw: unknown;
+      try {
+        parsedRaw = JSON.parse(responseContent);
+      } catch {
+        throw new Error(`${reviewProvider} reviewer returned invalid JSON in review response`);
+      }
+
+      const validated = groqReviewOutputSchema.safeParse(parsedRaw);
+      if (!validated.success) {
+        throw new Error(
+          `${reviewProvider} review output schema validation failed: ${validated.error.issues.map((i) => i.message).join(", ")}`,
+        );
+      }
+
+      reviewerOutput = validated.data;
+
+      if (!input.skipCache && responseContent.trim()) {
+        await setAiResponseCache({
+          projectId,
+          cacheKey: reviewCacheKey,
+          provider: reviewProvider,
+          model: reviewModel,
+          feature: "two_stage_review",
+          prompt: normalizedReviewPromptForCache,
+          responseText: responseContent,
+          promptTokens,
+          completionTokens,
+          estimatedCostUsd: actualCostUsd,
+        });
+      }
+    } catch (err) {
+      const rawError = err instanceof Error ? err.message : String(err);
+      const origMessage =
+        err instanceof AIProviderError &&
+        typeof (err.originalError as { message?: unknown } | undefined)?.message === "string"
+          ? (err.originalError as { message: string }).message
+          : undefined;
+      reviewerError = redactSecrets(
+        origMessage && !rawError.includes(origMessage)
+          ? `${rawError}: ${origMessage}`
+          : rawError,
+      );
+      if (isConfirmedProviderFailure(err)) {
+        await releaseAiBudgetReservation(reservation.id, reservation.ownerToken);
+      } else {
+        await markReservationUncertain(reservation.id, reviewerError, reservation.ownerToken);
+      }
+    } finally {
+      heartbeat.stop();
+    }
   }
 
-  // 7. Process Groq review and apply evidence-supported corrections
+  // 6. Handle reviewer failure / timeout (never silently switch reviewer providers)
+  if (!reviewerOutput) {
+    return candidates.map((c) =>
+      buildFallbackReviewResult({
+        candidate: c,
+        evidenceSource: evidence.source,
+        preAudit: preAuditMap.get(c.candidate_id),
+        semanticValidation: semanticValidationMap.get(c.candidate_id),
+        reviewStatus: "incomplete",
+        verdict: "error",
+        reviewerProvider: reviewProvider,
+        reviewerModel: reviewModel,
+        reason: `Independent ${reviewProvider} review failed or timed out`,
+        reviewError: reviewerError || `Unknown ${reviewProvider} reviewer error`,
+        fallbackToPrimary: true,
+      }),
+    );
+  }
+
+  // 7. Process reviewer output and apply evidence-supported corrections
   const reviewMap = new Map<string, GroqReviewOutput["candidate_reviews"][number]>();
-  for (const cr of groqReview.candidate_reviews) {
+  for (const cr of reviewerOutput.candidate_reviews) {
     reviewMap.set(cr.candidate_id, cr);
   }
 
-  // Audit missing scenarios from Groq: filter out unanchored hallucinations
+  // Audit missing scenarios from reviewer: filter out unanchored hallucinations
   const unsupportedSuggestions: string[] = [];
-  for (const ms of groqReview.missing_scenarios) {
+  for (const ms of reviewerOutput.missing_scenarios) {
     if (evidence.source === "crawler_dom") {
       const elements = evidence.elements || evidence.page?.elements || [];
       const anchorExists = elements.some(
@@ -598,46 +694,23 @@ export async function reviewCandidateBatch(
     const preAudit = preAuditMap.get(c.candidate_id);
 
     if (!cr) {
-      // Groq omitted this candidate from review response
-      const sem = semanticValidationMap.get(c.candidate_id);
-      results.push({
-        candidate_id: c.candidate_id,
-        title: c.title,
-        description: c.description,
-        steps: c.steps,
-        expected_result: c.expected_result,
-        category: c.category,
-        priority: c.priority,
-        scenario_id: c.scenario_id,
-        functionality_id: c.functionality_id,
-        preconditions: c.preconditions,
-        test_data: c.test_data,
-        ai_review_metadata: {
-          review_status: "incomplete",
-          reviewer_provider: "groq",
-          reviewer_model: reviewModel,
-          reviewed_at: new Date().toISOString(),
+      // Reviewer omitted this candidate from review response
+      results.push(
+        buildFallbackReviewResult({
+          candidate: c,
+          evidenceSource: evidence.source,
+          preAudit,
+          semanticValidation: semanticValidationMap.get(c.candidate_id),
+          reviewStatus: "incomplete",
           verdict: "error",
-          issues: ["Omitted from reviewer output"],
+          reviewerProvider: reviewProvider,
+          reviewerModel: reviewModel,
           reason: "Reviewer omitted this candidate from its response",
-          corrections_applied: false,
-          fallback_to_primary: true,
-          evidence_validation: preAudit
-            ? {
-                source: evidence.source,
-                valid: preAudit.valid,
-                invalid_steps: preAudit.invalidSteps,
-                unsupported_suggestions: unsupportedSuggestions,
-              }
-            : undefined,
-          semantic_validation: sem
-            ? {
-                ...sem,
-                support_level: "review_incomplete",
-              }
-            : undefined,
-        },
-      });
+          extraIssues: ["Omitted from reviewer output"],
+          unsupportedSuggestions,
+          fallbackToPrimary: true,
+        }),
+      );
       continue;
     }
 
@@ -653,7 +726,11 @@ export async function reviewCandidateBatch(
     if (cr.verdict === "needs_correction" && cr.corrected_steps && cr.corrected_steps.length > 0) {
       if (evidence.source === "crawler_dom") {
         // Validate Groq's corrected steps against crawler DOM evidence
-        const correctionAudit = validateStepsAgainstDomEvidence(cr.corrected_steps, evidence);
+        const correctionAudit = validateStepsAgainstDomEvidence(
+          cr.corrected_steps,
+          evidence,
+          cr.corrected_category || c.category,
+        );
         if (correctionAudit.valid) {
           finalTitle = cr.corrected_title || c.title;
           finalSteps = cr.corrected_steps;
@@ -665,13 +742,22 @@ export async function reviewCandidateBatch(
           correctionRejectionReason = `Groq corrections rejected: ${correctionAudit.invalidSteps.join("; ")}`;
         }
       } else {
-        // For requirements doc, apply corrections
-        finalTitle = cr.corrected_title || c.title;
-        finalSteps = cr.corrected_steps;
-        finalExpectedResult = cr.corrected_expected_result || c.expected_result;
-        if (cr.corrected_category) finalCategory = cr.corrected_category;
-        if (cr.corrected_priority) finalPriority = cr.corrected_priority;
-        correctionsApplied = true;
+        // Validate requirements-doc corrections strictly (syntax, vague assertions, DSL if present)
+        const reqCorrectionAudit = validateRequirementsCorrection(
+          cr.corrected_steps,
+          cr.corrected_expected_result || c.expected_result,
+          evidence,
+        );
+        if (reqCorrectionAudit.valid) {
+          finalTitle = cr.corrected_title || c.title;
+          finalSteps = cr.corrected_steps;
+          finalExpectedResult = cr.corrected_expected_result || c.expected_result;
+          if (cr.corrected_category) finalCategory = cr.corrected_category;
+          if (cr.corrected_priority) finalPriority = cr.corrected_priority;
+          correctionsApplied = true;
+        } else {
+          correctionRejectionReason = `Groq corrections rejected: ${reqCorrectionAudit.invalidSteps.join("; ")}`;
+        }
       }
     }
 
@@ -719,7 +805,7 @@ export async function reviewCandidateBatch(
       test_data: c.test_data,
       ai_review_metadata: {
         review_status: "reviewed",
-        reviewer_provider: "groq",
+        reviewer_provider: reviewProvider,
         reviewer_model: reviewModel,
         reviewed_at: new Date().toISOString(),
         verdict: cr.verdict,

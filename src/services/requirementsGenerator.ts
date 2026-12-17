@@ -1,7 +1,10 @@
 import { z } from "zod";
-import { callGeminiWithRetry, isRetryableGeminiError } from "./generator";
+import { invokeAIProviderWithRetry, isRetryableProviderError } from "./generator";
 import { redactSecrets } from "./runner";
 import { reviewCandidateBatch } from "./ai/twoStageReviewService";
+import { evaluateCandidatePersistenceGate } from "./ai/stepEvidenceValidator";
+import { logAuditEvent } from "./auditLogger";
+import { logger } from "./observability/logger";
 
 export const requirementTestCaseSchema = z.object({
   title: z.string().min(1).max(255),
@@ -96,9 +99,9 @@ CRITICAL RULES:
 
   let responseText: string;
   try {
-    responseText = await callGeminiWithRetry(prompt, { projectId: projectContext?.projectId });
+    responseText = await invokeAIProviderWithRetry(prompt, { projectId: projectContext?.projectId });
   } catch (error) {
-    if (isRetryableGeminiError(error)) {
+    if (isRetryableProviderError(error)) {
       throw new RequirementsGenerationError(
         "AI service is temporarily busy or rate limited. Please try again in a few moments.",
         error,
@@ -134,33 +137,10 @@ CRITICAL RULES:
       if (recovered.length >= 2) {
         const sanitized = recovered.map(sanitizeTestCase);
         if (projectContext?.projectId) {
-          const reviewed = await reviewCandidateBatch({
+          return await reviewAndFilterRequirementCandidates(sanitized, requirementsText, {
+            ...projectContext,
             projectId: projectContext.projectId,
-            candidates: sanitized.map((tc) => ({
-              title: tc.title,
-              description: tc.requirement_description,
-              steps: tc.steps,
-              expected_result: tc.expected_result,
-              category: tc.test_type,
-              priority: tc.priority,
-              preconditions: tc.preconditions,
-            })),
-            evidence: {
-              source: "requirements_doc",
-              appName: projectContext.name,
-              requirementText: requirementsText,
-            },
           });
-          return reviewed.map((r) => ({
-            title: r.title,
-            requirement_description: r.description,
-            preconditions: r.preconditions || "",
-            steps: r.steps,
-            expected_result: r.expected_result,
-            priority: r.priority,
-            test_type: r.category,
-            ai_review_metadata: r.ai_review_metadata as Record<string, unknown>,
-          }));
         }
         return sanitized;
       }
@@ -173,24 +153,65 @@ CRITICAL RULES:
 
   const sanitized = validated.data.map(sanitizeTestCase);
   if (projectContext?.projectId) {
-    const reviewed = await reviewCandidateBatch({
+    return await reviewAndFilterRequirementCandidates(sanitized, requirementsText, {
+      ...projectContext,
       projectId: projectContext.projectId,
-      candidates: sanitized.map((tc) => ({
-        title: tc.title,
-        description: tc.requirement_description,
-        steps: tc.steps,
-        expected_result: tc.expected_result,
-        category: tc.test_type,
-        priority: tc.priority,
-        preconditions: tc.preconditions,
-      })),
-      evidence: {
-        source: "requirements_doc",
-        appName: projectContext.name,
-        requirementText: requirementsText,
-      },
     });
-    return reviewed.map((r) => ({
+  }
+
+  return sanitized;
+}
+
+async function reviewAndFilterRequirementCandidates(
+  sanitized: RequirementTestCase[],
+  requirementsText: string,
+  projectContext: { name?: string; baseUrl?: string; projectId: string },
+): Promise<RequirementTestCase[]> {
+  const reviewed = await reviewCandidateBatch({
+    projectId: projectContext.projectId,
+    candidates: sanitized.map((tc) => ({
+      title: tc.title,
+      description: tc.requirement_description,
+      steps: tc.steps,
+      expected_result: tc.expected_result,
+      category: tc.test_type,
+      priority: tc.priority,
+      preconditions: tc.preconditions,
+    })),
+    evidence: {
+      source: "requirements_doc",
+      appName: projectContext.name,
+      requirementText: requirementsText,
+    },
+  });
+
+  const accepted: RequirementTestCase[] = [];
+  const allRejectionReasons: string[] = [];
+
+  for (const r of reviewed) {
+    const gate = evaluateCandidatePersistenceGate(r.ai_review_metadata, { hasTransitions: false });
+    if (!gate.accepted) {
+      allRejectionReasons.push(`${r.title}: ${gate.reasons.join("; ")}`);
+      logger.warn(`Rejected requirement test case "${r.title}": ${gate.reasons.join("; ")}`, {
+        projectId: projectContext.projectId,
+        aiReviewStatus: r.ai_review_metadata?.review_status,
+        aiVerdict: r.ai_review_metadata?.verdict,
+        rejectionReasons: gate.reasons,
+      });
+      await logAuditEvent({
+        projectId: projectContext.projectId,
+        action: "AI_REQUIREMENT_TEST_CASE_REJECTED",
+        targetResource: r.title,
+        outcome: "failure",
+        details: {
+          reasons: gate.reasons,
+          ai_review_metadata: r.ai_review_metadata,
+        },
+      }).catch(() => {});
+      continue;
+    }
+
+    accepted.push({
       title: r.title,
       requirement_description: r.description,
       preconditions: r.preconditions || "",
@@ -199,10 +220,17 @@ CRITICAL RULES:
       priority: r.priority,
       test_type: r.category,
       ai_review_metadata: r.ai_review_metadata as Record<string, unknown>,
-    }));
+    });
   }
 
-  return sanitized;
+  if (accepted.length === 0 && reviewed.length > 0) {
+    throw new RequirementsGenerationError(
+      `All generated requirement test cases were rejected by AI review or validation: ${allRejectionReasons.join(" | ")}`,
+      allRejectionReasons,
+    );
+  }
+
+  return accepted;
 }
 
 function sanitizeTestCase(tc: RequirementTestCase): RequirementTestCase {

@@ -12,7 +12,7 @@ import {
 import automationRoutes from "../routes/automation";
 import { createAuthHook } from "../services/auth";
 import { AccessDeniedError } from "../services/authService";
-import { callGeminiWithRetry } from "../services/generator";
+import { invokeAIProviderWithRetry } from "../services/generator";
 import * as runnerModule from "../services/runner";
 import * as apiRunnerModule from "../services/apiRunner";
 
@@ -24,11 +24,11 @@ vi.mock("../config/db", () => ({
 }));
 
 vi.mock("../services/generator", () => ({
-  callGeminiWithRetry: vi.fn(),
-  isRetryableGeminiError: vi.fn().mockReturnValue(false),
+  invokeAIProviderWithRetry: vi.fn(),
+  isRetryableProviderError: vi.fn().mockReturnValue(false),
 }));
 
-const mockedCallGemini = vi.mocked(callGeminiWithRetry);
+const mockedCallGemini = vi.mocked(invokeAIProviderWithRetry);
 
 describe("TASK 7: Automated Execution of AI-Generated Test Cases", () => {
   const testProjectId = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
@@ -412,6 +412,7 @@ describe("TASK 7: Automated Execution of AI-Generated Test Cases", () => {
                 project_name: "StockFlow",
                 requirement_doc_id: "doc-1",
                 test_case_title: "Test Web UI",
+                test_case_review_status: "approved",
               },
             ],
           } as any;
@@ -477,6 +478,7 @@ describe("TASK 7: Automated Execution of AI-Generated Test Cases", () => {
                 project_name: "StockFlow",
                 requirement_doc_id: "doc-1",
                 test_case_title: "Test API Health",
+                test_case_review_status: "approved",
               },
             ],
           } as any;
@@ -504,6 +506,43 @@ describe("TASK 7: Automated Execution of AI-Generated Test Cases", () => {
       expect(json.target_type).toBe("api");
       expect(json.actual_status).toBe(200);
       expect(json.expected_status).toBe(200);
+    });
+
+    it("blocks execution via /automations/:id/run when test case is pending or rejected", async () => {
+      for (const status of ["pending", "rejected"]) {
+        vi.mocked(pool.query).mockImplementationOnce(async (sql: string) => {
+          if (sql.includes("FROM test_case_automations a")) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  id: automationId,
+                  project_id: testProjectId,
+                  test_case_id: testCaseId,
+                  target_type: "web",
+                  status: "ready",
+                  web_steps: ["goto /test", "click #btn"],
+                  base_url: "https://stockflow.example.com",
+                  project_name: "StockFlow",
+                  requirement_doc_id: "doc-1",
+                  test_case_title: "Unapproved Test",
+                  test_case_review_status: status,
+                },
+              ],
+            } as any;
+          }
+          return { rowCount: 1, rows: [] } as any;
+        });
+
+        const res = await app.inject({
+          method: "POST",
+          url: `/automations/${automationId}/run`,
+          headers: { "x-api-key": validApiKey },
+        });
+
+        expect(res.statusCode).toBe(403);
+        expect(res.json().code).toBe("APPROVAL_REQUIRED");
+      }
     });
   });
 });

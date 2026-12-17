@@ -7,7 +7,7 @@ import {
   registerAIProvider,
 } from "../services/ai/providerFactory";
 import { AIProviderError } from "../services/ai/types";
-import { callGemini, isRetryableGeminiError } from "../services/generator";
+import { invokeAIProvider, isRetryableProviderError } from "../services/generator";
 
 // Hoist mock state for @google/genai
 const mockedGenAI = vi.hoisted(() => ({
@@ -286,21 +286,21 @@ describe("Stage 3A: GeminiProvider & AI Provider Architecture", () => {
     });
   });
 
-  describe("Backward Compatibility (callGemini & isRetryableGeminiError)", () => {
-    it("callGemini delegates to GeminiProvider and returns JSON text", async () => {
+  describe("Provider Invocation & Retry Helpers (invokeAIProvider & isRetryableProviderError)", () => {
+    it("invokeAIProvider delegates to GeminiProvider and returns JSON text", async () => {
       mockedGenAI.responsePayload = {
         text: '{"hello": "world"}',
         usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
       };
 
-      const result = await callGemini("Say hello");
+      const result = await invokeAIProvider("Say hello");
       expect(result).toBe('{"hello": "world"}');
     });
 
-    it("isRetryableGeminiError delegates to isRetryableAIError", () => {
-      expect(isRetryableGeminiError(new Error("Resource_exhausted"))).toBe(true);
-      expect(isRetryableGeminiError(new Error("429 Too Many Requests"))).toBe(true);
-      expect(isRetryableGeminiError(new Error("Invalid API key"))).toBe(false);
+    it("isRetryableProviderError delegates to isRetryableAIError", () => {
+      expect(isRetryableProviderError(new Error("Resource_exhausted"))).toBe(true);
+      expect(isRetryableProviderError(new Error("429 Too Many Requests"))).toBe(true);
+      expect(isRetryableProviderError(new Error("Invalid API key"))).toBe(false);
     });
   });
 });

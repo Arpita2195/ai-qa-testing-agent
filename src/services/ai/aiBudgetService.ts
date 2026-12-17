@@ -3,7 +3,8 @@ import { pool } from "../../config/db";
 import { logger } from "../observability/logger";
 import { logAuditEvent } from "../auditLogger";
 import { recordAiUsage } from "../observability/metricsService";
-import { AIProviderError } from "./types";
+import { estimateReservationCostUsd } from "./pricing";
+import { AIProviderError, type AIProviderType } from "./types";
 
 export interface ProjectBudgetStatus {
   allowed: boolean;
@@ -36,7 +37,11 @@ export interface AiBudgetReservation {
 
 export interface BudgetReservationOptions {
   estimatedTokens?: number;
+  estimatedPromptTokens?: number;
+  estimatedCompletionTokens?: number;
   estimatedCostUsd?: number;
+  provider?: AIProviderType;
+  model?: string;
   feature?: string;
   actorId?: string;
 }
@@ -195,10 +200,18 @@ export async function reserveAiBudget(
 ): Promise<AiBudgetReservation> {
   const {
     estimatedTokens = 6000,
-    estimatedCostUsd = 0.0006,
     feature = "general",
     actorId,
   } = options;
+  const estimatedCostUsd =
+    options.estimatedCostUsd !== undefined
+      ? options.estimatedCostUsd
+      : estimateReservationCostUsd({
+          provider: options.provider,
+          model: options.model,
+          estimatedPromptTokens: options.estimatedPromptTokens ?? Math.ceil(estimatedTokens * 0.7),
+          estimatedCompletionTokens: options.estimatedCompletionTokens ?? Math.floor(estimatedTokens * 0.3),
+        });
 
   const client = await pool.connect();
   try {
@@ -439,6 +452,7 @@ export async function reconcileAiBudgetReservation(
   actual: {
     promptTokens: number;
     completionTokens: number;
+    cachedTokens?: number;
     estimatedCostUsd: number;
     model: string;
     provider: string;
@@ -482,6 +496,8 @@ export async function reconcileAiBudgetReservation(
       provider: actual.provider as any,
       promptTokens: actual.promptTokens,
       completionTokens: actual.completionTokens,
+      cachedTokens: actual.cachedTokens,
+      estimatedCostUsd: actual.estimatedCostUsd,
       durationMs: actual.durationMs,
       createdBy: actual.createdBy,
     });

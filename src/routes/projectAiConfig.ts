@@ -30,7 +30,9 @@ const updateAiConfigSchema = z.object({
   clearApiKey: z.boolean().optional(),
   baseUrl: z.string().trim().max(500).optional().nullable(),
   twoStageReviewEnabled: z.boolean().optional(),
+  reviewProvider: z.enum(["gemini", "openai", "ollama", "groq"]).optional().nullable(),
   reviewModel: z.string().trim().max(100).optional().nullable(),
+  reviewBaseUrl: z.string().trim().max(500).optional().nullable(),
   reviewerApiKey: z.string().trim().optional().nullable(),
   clearReviewerApiKey: z.boolean().optional(),
 });
@@ -41,7 +43,9 @@ const testAiConfigSchema = z.object({
   apiKey: z.string().trim().optional().nullable(),
   baseUrl: z.string().trim().max(500).optional().nullable(),
   testReviewer: z.boolean().optional(),
+  reviewProvider: z.enum(["gemini", "openai", "ollama", "groq"]).optional().nullable(),
   reviewModel: z.string().trim().max(100).optional().nullable(),
+  reviewBaseUrl: z.string().trim().max(500).optional().nullable(),
   reviewerApiKey: z.string().trim().optional().nullable(),
 });
 
@@ -110,7 +114,9 @@ export const projectAiConfigRoutes: FastifyPluginAsync = async (fastify) => {
             clearApiKey: body.data.clearApiKey,
             baseUrl: body.data.baseUrl,
             twoStageReviewEnabled: body.data.twoStageReviewEnabled,
+            reviewProvider: body.data.reviewProvider as AIProviderType | undefined | null,
             reviewModel: body.data.reviewModel,
+            reviewBaseUrl: body.data.reviewBaseUrl,
             reviewerApiKey: body.data.reviewerApiKey,
             clearReviewerApiKey: body.data.clearReviewerApiKey,
           },
@@ -132,6 +138,7 @@ export const projectAiConfigRoutes: FastifyPluginAsync = async (fastify) => {
             hasPrimaryApiKey: saved.hasPrimaryApiKey,
             hasReviewerApiKey: saved.hasReviewerApiKey,
             twoStageReviewEnabled: saved.twoStageReviewEnabled,
+            reviewProvider: saved.reviewProvider,
             reviewModel: saved.reviewModel,
             hasBaseUrl: Boolean(saved.baseUrl),
           },
@@ -211,7 +218,9 @@ export const projectAiConfigRoutes: FastifyPluginAsync = async (fastify) => {
         apiKey: body.data.apiKey,
         baseUrl: body.data.baseUrl,
         testReviewer: body.data.testReviewer,
+        reviewProvider: body.data.reviewProvider as AIProviderType | undefined | null,
         reviewModel: body.data.reviewModel,
+        reviewBaseUrl: body.data.reviewBaseUrl,
         reviewerApiKey: body.data.reviewerApiKey,
       });
 

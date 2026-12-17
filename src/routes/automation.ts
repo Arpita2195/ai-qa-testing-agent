@@ -518,7 +518,8 @@ const automationRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     const autoRes = await pool.query(
-      `SELECT a.*, p.base_url, p.name as project_name, tc.requirement_doc_id, tc.title as test_case_title
+      `SELECT a.*, p.base_url, p.name as project_name, tc.requirement_doc_id, tc.title as test_case_title,
+              tc.review_status as test_case_review_status
        FROM test_case_automations a
        JOIN projects p ON p.id = a.project_id
        JOIN test_cases tc ON tc.id = a.test_case_id
@@ -533,6 +534,27 @@ const automationRoutes: FastifyPluginAsync = async (fastify) => {
     const automation = autoRes.rows[0];
     if (request.user) {
       await assertProjectAccess(request.user, automation.project_id, "qa_engineer");
+    }
+
+    if (automation.test_case_review_status !== "approved") {
+      await logAuditEvent({
+        actorId: request.user?.id,
+        action: "AUTOMATION_EXECUTION_BLOCKED_UNAPPROVED",
+        projectId: automation.project_id,
+        targetResource: automation.test_case_title,
+        outcome: "denied",
+        details: {
+          automationId: automation.id,
+          testCaseId: automation.test_case_id,
+          reviewStatus: automation.test_case_review_status ?? "unknown",
+        },
+        ipAddress: request.ip,
+      });
+      return reply.code(403).send({
+        error: `Cannot execute automation: underlying test case is "${automation.test_case_review_status ?? "unapproved"}" and requires human QA Manager approval.`,
+        code: "APPROVAL_REQUIRED",
+        review_status: automation.test_case_review_status,
+      });
     }
 
     // Safety check instructions
@@ -897,10 +919,10 @@ const automationRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const queryParts = [
-        `SELECT a.*, tc.title as test_case_title, tc.requirement_doc_id
+        `SELECT a.*, tc.title as test_case_title, tc.requirement_doc_id, tc.review_status as test_case_review_status
          FROM test_case_automations a
          JOIN test_cases tc ON tc.id = a.test_case_id
-         WHERE a.project_id = $1 AND a.status IN ('ready', 'approved')`,
+         WHERE a.project_id = $1 AND a.status IN ('ready', 'approved') AND tc.review_status = 'approved'`,
       ];
       const queryValues: any[] = [project.id];
 

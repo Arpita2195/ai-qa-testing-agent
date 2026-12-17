@@ -594,7 +594,7 @@ describe("Stage 3C: Manual Project-Level AI Provider Configuration & Security", 
   });
 
   describe("7. AI Generation Call Sites Provider Resolution", () => {
-    it("callGemini resolves project configured provider when projectId is passed", async () => {
+    it("invokeAIProvider resolves project configured provider when projectId is passed", async () => {
       await saveProjectAiConfig(
         testProjectId,
         {
@@ -606,7 +606,7 @@ describe("Stage 3C: Manual Project-Level AI Provider Configuration & Security", 
       );
 
       // Create a mock provider to verify it receives the prompt
-      const { callGemini } = await import("../services/generator");
+      const { invokeAIProvider } = await import("../services/generator");
       const mockProvider = {
         providerType: "openai" as const,
         generateText: async (opts: any) => ({
@@ -621,7 +621,7 @@ describe("Stage 3C: Manual Project-Level AI Provider Configuration & Security", 
         testConnection: async () => ({ success: true, provider: "openai" as const, model: "gpt-4o" }),
       };
 
-      const result = await callGemini("test prompt", {
+      const result = await invokeAIProvider("test prompt", {
         projectId: testProjectId,
         provider: mockProvider as any,
       });

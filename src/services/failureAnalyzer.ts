@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { env } from "../config/env";
-import { callGemini } from "./generator";
+import { invokeAIProvider } from "./generator";
 
 export interface FailureAnalysisInput {
   title: string;
@@ -20,8 +20,8 @@ const failureAnalysisSchema = z.object({
   reproduction_steps: z.array(z.string()),
 });
 
-async function callGeminiForFailure(prompt: string, projectId?: string): Promise<string> {
-  return await callGemini(prompt, {
+async function invokeAIForFailureAnalysis(prompt: string, projectId?: string): Promise<string> {
+  return await invokeAIProvider(prompt, {
     projectId,
     feature: "failure_analysis",
     skipCache: true, // Context-sensitive failure analysis is strictly never cached
@@ -64,7 +64,7 @@ The test runner has already determined that this test failed. Do not decide or c
 Failure data:
 ${JSON.stringify(sanitizedInput)}`;
 
-  const responseText = await callGeminiForFailure(prompt, options?.projectId);
+  const responseText = await invokeAIForFailureAnalysis(prompt, options?.projectId);
   let parsed: unknown;
 
   try {

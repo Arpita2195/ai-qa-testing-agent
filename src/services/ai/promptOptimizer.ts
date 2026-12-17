@@ -7,10 +7,23 @@ export interface ElementOptimizationStats {
   tokensSavedEstimate: number;
 }
 
+function isSensitiveElementField(el: PageElement): boolean {
+  const descriptor = `${el.type || ""} ${el.name || ""} ${el.label || ""} ${el.placeholder || ""} ${el.selector || ""}`.toLowerCase();
+  if (/password|passwd|secret|token|apikey|api_key|auth|csrf|cookie|session|bearer|ssn|cvv|card/i.test(descriptor)) {
+    return true;
+  }
+  const val = (el.value || "").trim();
+  if (!val) return false;
+  if (/^eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+/.test(val) || /^bearer\s+/i.test(val)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Optimizes DOM page elements to reduce prompt token consumption while
  * strictly preserving interactive forms, inputs, buttons, tables, headings,
- * and testable assertions across positive, negative, boundary, and edge-case scenarios.
+ * labels, validation attributes, and testable assertions across scenarios.
  */
 export function optimizePageElements(
   elements: PageElement[] = [],
@@ -26,20 +39,25 @@ export function optimizePageElements(
   const groupCounts = new Map<string, number>();
 
   for (const el of elements) {
-    // 1. Always retain interactive form controls, action buttons, inputs, tabs, and tables
+    // 1. Always retain interactive form controls, action buttons, inputs, tabs, custom interactive controls, and tables
     const isInteractive =
       el.tag === "input" ||
       el.tag === "button" ||
       el.tag === "select" ||
       el.tag === "textarea" ||
+      el.tag === "form" ||
       el.tag === "a" ||
       el.tag === "th" ||
+      el.tag === "summary" ||
       el.type === "submit" ||
       el.type === "button" ||
       el.type === "password" ||
       el.type === "email" ||
       Boolean(el.name) ||
       Boolean(el.placeholder) ||
+      Boolean(el.label) ||
+      Boolean(el.role) ||
+      (el.tabIndex !== undefined && el.tabIndex >= 0) ||
       Boolean(el.options && el.options.length > 0) ||
       Boolean(el.selector && (el.selector.includes("[role=") || el.selector.includes(".p-")));
 
@@ -71,7 +89,7 @@ export function optimizePageElements(
 
     groupCounts.set(clusterKey, currentGroupCount + 1);
 
-    // Clean up empty fields to minimize JSON tokens
+    // Preserve structured attributes while excluding sensitive values (passwords, tokens, cookies)
     const cleaned: PageElement = {
       tag: el.tag,
       selector: el.selector,
@@ -80,7 +98,18 @@ export function optimizePageElements(
     if (el.type) cleaned.type = el.type;
     if (el.name) cleaned.name = el.name;
     if (el.placeholder) cleaned.placeholder = el.placeholder;
-    if (textTrimmed) cleaned.text = textTrimmed.slice(0, 150); // Avoid huge paragraphs in element labels
+    if (el.label) cleaned.label = el.label.slice(0, 100);
+    if (el.role) cleaned.role = el.role;
+    if (el.tabIndex !== undefined) cleaned.tabIndex = el.tabIndex;
+    if (el.formSelector) cleaned.formSelector = el.formSelector;
+    if (el.href) cleaned.href = el.href;
+    if (el.required !== undefined) cleaned.required = el.required;
+    if (el.validation && Object.keys(el.validation).length > 0) cleaned.validation = el.validation;
+    if (el.value !== undefined && el.value !== "" && !isSensitiveElementField(el)) {
+      cleaned.value = el.value.slice(0, 120);
+    }
+    if (el.options && el.options.length > 0) cleaned.options = el.options.slice(0, 25);
+    if (textTrimmed) cleaned.text = textTrimmed.slice(0, 150);
 
     filtered.push(cleaned);
   }
@@ -162,7 +191,8 @@ export function compactPageDataForPrompt(page: PageData | ScrapedPage): Record<s
     url: page.url,
     path: pagePath,
     title: (page.title || "").trim(),
-    headings: "headings" in page && page.headings ? page.headings.slice(0, 10) : [],
+    headings: "headings" in page && page.headings ? page.headings.slice(0, 15) : [],
+    text: ("text" in page && page.text ? page.text : "").trim().slice(0, 1500),
     elements: optimizedElements,
   };
 }

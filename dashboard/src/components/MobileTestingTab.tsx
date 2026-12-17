@@ -287,7 +287,10 @@ export function MobileTestingTab({ projectId }: { projectId: string }) {
       }
 
       if (modalMode === "create") {
-        // 1. Create test case
+        const canSelfApprove = user?.role === "admin" || user?.role === "qa_manager";
+        const createApproved = canSelfApprove && formStatus === "approved";
+
+        // 1. Create test case (defaults to pending unless QA Manager explicitly creates approved)
         const tcRes = await api<{ id: string }>(`/projects/${projectId}/test-cases`, {
           method: "POST",
           body: JSON.stringify({
@@ -295,31 +298,33 @@ export function MobileTestingTab({ projectId }: { projectId: string }) {
             description: `Automated Android test for ${formPackage}`,
             steps: stepsArray,
             expected_result: "All assertions pass and application interactions succeed",
-            review_status: formStatus === "approved" ? "approved" : "pending",
+            review_status: createApproved ? "approved" : "pending",
           }),
         });
 
-        // 2. Generate automation record
-        await api(`/projects/${projectId}/automations/generate`, {
-          method: "POST",
-          body: JSON.stringify({ testCaseId: tcRes.id }),
-        });
-
-        // 3. Update automation record with mobile details
-        const currentAutos = await api<TestCaseAutomation[]>(`/projects/${projectId}/automations`);
-        const createdAuto = currentAutos.find((a) => a.test_case_id === tcRes.id);
-        if (createdAuto) {
-          await api(`/automations/${createdAuto.id}`, {
-            method: "PATCH",
-            body: JSON.stringify({
-              status: formStatus,
-              mobile_steps: stepsArray,
-              app_package: formPackage,
-              app_activity: formActivity,
-              ...(formUdid ? { device_udid: formUdid } : {}),
-              platform: "android",
-            }),
+        if (createApproved) {
+          // 2. Generate automation record (requires approved test case)
+          await api(`/projects/${projectId}/automations/generate`, {
+            method: "POST",
+            body: JSON.stringify({ testCaseId: tcRes.id }),
           });
+
+          // 3. Update automation record with mobile details
+          const currentAutos = await api<TestCaseAutomation[]>(`/projects/${projectId}/automations`);
+          const createdAuto = currentAutos.find((a) => a.test_case_id === tcRes.id);
+          if (createdAuto) {
+            await api(`/automations/${createdAuto.id}`, {
+              method: "PATCH",
+              body: JSON.stringify({
+                status: formStatus,
+                mobile_steps: stepsArray,
+                app_package: formPackage,
+                app_activity: formActivity,
+                ...(formUdid ? { device_udid: formUdid } : {}),
+                platform: "android",
+              }),
+            });
+          }
         }
       } else if (editingId) {
         // Edit existing automation
@@ -835,7 +840,13 @@ export function MobileTestingTab({ projectId }: { projectId: string }) {
                     type="button"
                     style={{ width: "100%", fontSize: "0.82rem", padding: "6px 10px" }}
                     onClick={() => handleRunSingle(auto)}
-                    disabled={isRunning || batchRunning || !canExecuteMobile}
+                    disabled={
+                      isRunning ||
+                      batchRunning ||
+                      !canExecuteMobile ||
+                      (auto.test_case_review_status ? auto.test_case_review_status !== "approved" : !isApproved)
+                    }
+                    title={isApproved ? "Execute on Android device" : "Human QA approval required before execution"}
                   >
                     {isRunning ? "Executing..." : "▶ Run on Device"}
                   </button>
@@ -845,7 +856,13 @@ export function MobileTestingTab({ projectId }: { projectId: string }) {
                     className="secondary"
                     style={{ width: "100%", fontSize: "0.82rem", padding: "6px 10px" }}
                     onClick={() => handleQueueBackground(auto)}
-                    disabled={isRunning || batchRunning || !canExecuteMobile}
+                    disabled={
+                      isRunning ||
+                      batchRunning ||
+                      !canExecuteMobile ||
+                      (auto.test_case_review_status ? auto.test_case_review_status !== "approved" : !isApproved)
+                    }
+                    title={isApproved ? "Queue background execution" : "Human QA approval required before execution"}
                   >
                     ⏳ Queue (Postgres)
                   </button>

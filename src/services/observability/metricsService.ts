@@ -15,6 +15,8 @@ export interface AiUsageRecordParams {
   model: string;
   promptTokens: number;
   completionTokens: number;
+  cachedTokens?: number;
+  estimatedCostUsd?: number;
   durationMs?: number;
   createdBy?: string;
   provider?: AIProviderType;
@@ -244,12 +246,16 @@ export { calculateEstimatedCostUsd };
 export async function recordAiUsage(params: AiUsageRecordParams): Promise<void> {
   const provider = params.provider || "gemini";
   const totalTokens = params.promptTokens + params.completionTokens;
-  const estimatedCost = calculateEstimatedCostUsd(
-    params.model,
-    params.promptTokens,
-    params.completionTokens,
-    provider,
-  );
+  const estimatedCost =
+    typeof params.estimatedCostUsd === "number"
+      ? params.estimatedCostUsd
+      : calculateEstimatedCostUsd(
+          params.model,
+          params.promptTokens,
+          params.completionTokens,
+          provider,
+          params.cachedTokens || 0,
+        );
 
   try {
     await pool.query(

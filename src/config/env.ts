@@ -7,8 +7,8 @@ dotenv.config();
 export const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3000),
   DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
-  GEMINI_API_KEY: z.string().min(1, "GEMINI_API_KEY is required"),
-  AI_MODEL: z.string().min(1, "AI_MODEL is required"),
+  GEMINI_API_KEY: z.string().optional(),
+  AI_MODEL: z.string().optional().default("gemini-3.1-flash-lite"),
   OPENAI_API_KEY: z.string().optional(),
   OPENAI_MODEL: z.string().optional(),
   OLLAMA_BASE_URL: z.string().optional(),

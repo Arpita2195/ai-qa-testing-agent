@@ -12,9 +12,15 @@ vi.mock("@google/genai", () => ({
   },
 }));
 
+const mockClient = vi.hoisted(() => ({
+  query: vi.fn(),
+  release: vi.fn(),
+}));
+
 vi.mock("../config/db", () => ({
   pool: {
     query: vi.fn(),
+    connect: vi.fn(),
   },
 }));
 
@@ -46,6 +52,14 @@ describe("AI QA Orchestrator", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(pool.query).mockResolvedValue({ rowCount: 0, rows: [] } as any);
+    vi.mocked(pool.connect).mockResolvedValue(mockClient as any);
+    mockClient.query.mockImplementation(async (sql: string) => {
+      if (typeof sql === "string" && sql.includes("INSERT INTO ai_budget_reservations")) {
+        return { rows: [{ id: "res-1" }] };
+      }
+      return { rowCount: 0, rows: [] };
+    });
     mocked.responseText = JSON.stringify({
       analysis: "Test auth and regression",
       planned_steps: [

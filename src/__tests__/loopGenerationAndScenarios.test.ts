@@ -358,12 +358,16 @@ describe("Stage 1: Functionality Inventory, Scenario Planning & Loop Generation"
         return { rowCount: 1, rows: [] } as any;
       });
 
-      // Mock AI response
+      // Mock AI response using the exact planned scenario ID
+      const expectedScenarioId = planScenariosForFunctionality(
+        discoverPageFunctionalities(siteData.pages[0], projectId)[0],
+      )[0].scenarioId;
+
       mockedAi.responseText = JSON.stringify([
         {
           title: "Verify standard search displays results",
           description: "Search with valid query",
-          scenario_id: "SCEN-SEARCH-FILTERING-ON-POS-01",
+          scenario_id: expectedScenarioId,
           category: "positive",
           priority: "high",
           steps: [
@@ -407,10 +411,15 @@ describe("Stage 1: Functionality Inventory, Scenario Planning & Loop Generation"
         return { rowCount: 1, rows: [] } as any;
       });
 
+      const dupScenarioId = planScenariosForFunctionality(
+        discoverPageFunctionalities(siteData.pages[0], projectId)[0],
+      )[0].scenarioId;
+
       mockedAi.responseText = JSON.stringify([
         {
           title: "Existing Duplicate Title", // Case-insensitive duplicate
           description: "Duplicate",
+          scenario_id: dupScenarioId,
           steps: ["goto /inventory", "expect text Search inventory items"],
           expected_result: "Result",
         },
@@ -434,10 +443,15 @@ describe("Stage 1: Functionality Inventory, Scenario Planning & Loop Generation"
         return { rowCount: 1, rows: [] } as any;
       });
 
+      const invalidCaseScenarioId = planScenariosForFunctionality(
+        discoverPageFunctionalities(siteData.pages[0], projectId)[0],
+      )[0].scenarioId;
+
       mockedAi.responseText = JSON.stringify([
         {
           title: "Invalid selector case",
           description: "Uses nonexistent selector",
+          scenario_id: invalidCaseScenarioId,
           steps: [
             "goto /inventory",
             "click #nonexistent-button-selector", // Absent from DOM
@@ -545,26 +559,30 @@ describe("Stage 1: Functionality Inventory, Scenario Planning & Loop Generation"
         return { rowCount: 1, rows: [] } as any;
       });
 
+      const mockPage: PageData = {
+        title: "Inventory",
+        url: "https://example.test/inventory",
+        path: "/inventory",
+        headings: ["Items"],
+        text: "List of items",
+        elements: [{ tag: "button", selector: "#btn", text: "Click" }],
+      };
+      const routeScenarioId = planScenariosForFunctionality(
+        discoverPageFunctionalities(mockPage, projectId)[0],
+      )[0].scenarioId;
+
       const pageReader = await import("../services/pageReader");
       vi.mocked(pageReader.readSite).mockResolvedValueOnce({
         isLoggedIn: false,
         loginSteps: [],
-        pages: [
-          {
-            title: "Inventory",
-            url: "https://example.test/inventory",
-            path: "/inventory",
-            headings: ["Items"],
-            text: "List of items",
-            elements: [{ tag: "button", selector: "#btn", text: "Click" }],
-          },
-        ],
+        pages: [mockPage],
       });
 
       mockedAi.responseText = JSON.stringify([
         {
           title: "Verify search on /inventory",
           description: "Test description",
+          scenario_id: routeScenarioId,
           steps: ["goto /inventory", "click #btn", "expect text List of items"],
           expected_result: "Passes",
         },
@@ -642,26 +660,30 @@ describe("Stage 1: Functionality Inventory, Scenario Planning & Loop Generation"
         return { rowCount: 1, rows: [] } as any;
       });
 
+      const defaultMockPage: PageData = {
+        title: "Inventory",
+        url: "https://example.test/inventory",
+        path: "/inventory",
+        headings: ["Items"],
+        text: "List of items",
+        elements: [{ tag: "button", selector: "#btn", text: "Click" }],
+      };
+      const defaultScenarioId = planScenariosForFunctionality(
+        discoverPageFunctionalities(defaultMockPage, projectId)[0],
+      )[0].scenarioId;
+
       const pageReader = await import("../services/pageReader");
       vi.mocked(pageReader.readSite).mockResolvedValueOnce({
         isLoggedIn: false,
         loginSteps: [],
-        pages: [
-          {
-            title: "Inventory",
-            url: "https://example.test/inventory",
-            path: "/inventory",
-            headings: ["Items"],
-            text: "List of items",
-            elements: [{ tag: "button", selector: "#btn", text: "Click" }],
-          },
-        ],
+        pages: [defaultMockPage],
       });
 
       mockedAi.responseText = JSON.stringify([
         {
           title: "Verify items on default flow",
           description: "Test description",
+          scenario_id: defaultScenarioId,
           steps: ["goto /inventory", "click #btn", "expect text List of items"],
           expected_result: "Passes",
         },
@@ -806,10 +828,23 @@ describe("Stage 1: Functionality Inventory, Scenario Planning & Loop Generation"
         return { rowCount: 1, rows: [] } as any;
       });
 
+      const jobMockPage: PageData = {
+        title: "Inventory",
+        url: "https://example.test/inventory",
+        path: "/inventory",
+        headings: ["Items"],
+        text: "Search inventory items",
+        elements: [{ tag: "button", selector: "#search-submit", text: "Search" }],
+      };
+      const jobScenarioId = planScenariosForFunctionality(
+        discoverPageFunctionalities(jobMockPage, projectId)[0],
+      )[0].scenarioId;
+
       mockedAi.responseText = JSON.stringify([
         {
           title: "Verify items on /inventory",
           description: "Job test case",
+          scenario_id: jobScenarioId,
           steps: ["goto /inventory", "click #search-submit", "expect text Search inventory items"],
           expected_result: "Success",
         },
@@ -821,16 +856,7 @@ describe("Stage 1: Functionality Inventory, Scenario Planning & Loop Generation"
         siteData: {
           isLoggedIn: false,
           loginSteps: [],
-          pages: [
-            {
-              title: "Inventory",
-              url: "https://example.test/inventory",
-              path: "/inventory",
-              headings: ["Items"],
-              text: "Search inventory items",
-              elements: [{ tag: "button", selector: "#search-submit", text: "Search" }],
-            },
-          ],
+          pages: [jobMockPage],
         },
       };
 

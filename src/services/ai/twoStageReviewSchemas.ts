@@ -107,7 +107,7 @@ export type SemanticValidation = z.infer<typeof semanticValidationSchema>;
  */
 export const aiReviewMetadataSchema = z.object({
   review_status: z.enum(["reviewed", "incomplete", "skipped"]),
-  reviewer_provider: z.literal("groq").default("groq"),
+  reviewer_provider: z.enum(["gemini", "openai", "ollama", "groq"]).default("groq"),
   reviewer_model: z.string().default("openai/gpt-oss-120b"),
   reviewed_at: z.string(),
   verdict: z.enum(["approved", "needs_correction", "redundant", "unsupported", "skipped", "error"]).optional(),

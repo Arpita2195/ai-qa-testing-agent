@@ -5,6 +5,7 @@ import {
   EvidenceSupportLevel,
 } from './twoStageReviewSchemas';
 import { EvidenceContext } from './twoStageReviewService';
+import { validateStepsAgainstEvidence } from './stepEvidenceValidator';
 
 /**
  * Result of validating a candidate test case against empirical state transition evidence.
@@ -36,86 +37,56 @@ export function validateCandidateSemanticEvidence(
   const unsupportedAssertions: string[] = [];
 
   const elements = evidence.elements || evidence.page?.elements || [];
-  const elementMap = new Map(elements.map((el) => [el.selector, el]));
   const pagePath = evidence.pagePath || (evidence.page && 'path' in evidence.page ? evidence.page.path : '');
 
   // --------------------------------------------------------------------------
-  // LEVEL 1 & 3: Syntax, Executability, and Selector Existence
+  // LEVEL 1 & 3: Syntax, Executability, Selector Existence, and Action Validity
   // --------------------------------------------------------------------------
   let syntaxExecutability = true;
   let selectorExistence = true;
   let actionValidity = true;
+  let interactedSelectors: string[] = [];
+  let hasAssertionEvidenceFailure = false;
 
-  const interactedSelectors: string[] = [];
-  let mainActionType: 'click' | 'search' | 'tab' | 'modal' | 'form' | 'navigation' | 'unknown' = 'unknown';
-
-  for (const [idx, rawStep] of candidate.steps.entries()) {
-    const step = rawStep.trim();
-
-    if (step.startsWith('goto ')) {
-      const path = step.slice('goto '.length).trim();
-      if (!path.startsWith('/')) {
+  if (evidence.source === 'requirements_doc') {
+    for (const [idx, rawStep] of candidate.steps.entries()) {
+      const step = rawStep.trim();
+      if (!step) {
         syntaxExecutability = false;
-        issues.push(`Step ${idx + 1}: goto path must start with "/"`);
-      } else if (pagePath && path !== pagePath && !transitions.some((t) => t.destination_path === path)) {
-        // Path is acceptable if it matches pagePath or is a recorded destination_path in evidence
+        issues.push(`Step ${idx + 1}: step cannot be empty`);
+      } else if (/submitted without errors|works properly|functions as expected/i.test(step)) {
         syntaxExecutability = false;
-        issues.push(`Step ${idx + 1}: goto path "${path}" is not documented in page or transition evidence`);
+        issues.push(`Step ${idx + 1}: vague assertion "${step}" is not allowed`);
       }
-      continue;
     }
-
-    if (step.startsWith('click ')) {
-      const selector = step.slice('click '.length).trim();
-      interactedSelectors.push(selector);
-      if (!elementMap.has(selector)) {
-        selectorExistence = false;
-        issues.push(`Step ${idx + 1}: click selector "${selector}" does not exist in observed page elements`);
-      } else {
-        const el = elementMap.get(selector)!;
-        if (el.tag === 'input' && (el.type === 'text' || el.type === 'search')) {
-          actionValidity = false;
-          issues.push(`Step ${idx + 1}: clicking text/search input "${selector}" without filling it is incomplete`);
-        }
-      }
-      continue;
+    const expTrimmed = (candidate.expected_result || '').trim();
+    if (!expTrimmed || /submitted without errors|works properly/i.test(expTrimmed)) {
+      hasAssertionEvidenceFailure = true;
+      issues.push(`Expected result "${candidate.expected_result}" is vague or empty`);
     }
+  } else {
+    const stepCheck = validateStepsAgainstEvidence({
+      steps: candidate.steps,
+      pageData: evidence.page,
+      pagePath,
+      appName: evidence.appName,
+      elements,
+      visibleText: evidence.visibleText,
+      transitions,
+      destinationPages: evidence.pages,
+      category: candidate.category,
+    });
 
-    if (step.startsWith('fill ')) {
-      const rest = step.slice('fill '.length);
-      const sep = rest.indexOf('|');
-      if (sep === -1) {
-        syntaxExecutability = false;
-        issues.push(`Step ${idx + 1}: fill step is missing delimiter ("|")`);
-        continue;
-      }
-      const selector = rest.slice(0, sep).trim();
-      interactedSelectors.push(selector);
-      if (!elementMap.has(selector)) {
-        selectorExistence = false;
-        issues.push(`Step ${idx + 1}: fill selector "${selector}" does not exist in observed page elements`);
-      } else {
-        const el = elementMap.get(selector)!;
-        if (el.tag !== 'input' && el.tag !== 'textarea' && el.tag !== 'select') {
-          actionValidity = false;
-          issues.push(`Step ${idx + 1}: cannot fill non-input element <${el.tag}> ("${selector}")`);
-        }
-      }
-      continue;
-    }
-
-    if (step.startsWith('expect text ')) {
-      const expectedText = step.slice('expect text '.length).trim();
-      if (!expectedText) {
-        syntaxExecutability = false;
-        issues.push(`Step ${idx + 1}: expected text assertion is empty`);
-      }
-      continue;
-    }
-
-    syntaxExecutability = false;
-    issues.push(`Step ${idx + 1}: unsupported step format "${step}"`);
+    syntaxExecutability = stepCheck.syntaxExecutability;
+    selectorExistence = stepCheck.selectorExistence;
+    actionValidity = stepCheck.actionValidity;
+    interactedSelectors = stepCheck.interactedSelectors;
+    issues.push(...stepCheck.invalidSteps);
+    hasAssertionEvidenceFailure = stepCheck.issues.some(
+      (issue) => issue.kind === 'evidence' || issue.kind === 'assertion',
+    );
   }
+  let mainActionType: 'click' | 'search' | 'tab' | 'modal' | 'form' | 'navigation' | 'unknown' = 'unknown';
 
   // --------------------------------------------------------------------------
   // LEVEL 2 & 4: Action Validity and Transition Evidence Support
@@ -149,8 +120,8 @@ export function validateCandidateSemanticEvidence(
   const expectedLower = candidate.expected_result.toLowerCase();
   const titleLower = candidate.title.toLowerCase();
 
-  // Rule 1: Syntax or selector failure immediately marks unsupported
-  if (!syntaxExecutability || !selectorExistence || !actionValidity) {
+  // Rule 1: Syntax, selector, action, or step assertion evidence failure immediately marks unsupported
+  if (!syntaxExecutability || !selectorExistence || !actionValidity || hasAssertionEvidenceFailure) {
     semanticCorrectness = false;
     supportLevel = 'unsupported';
     unsupportedAssertions.push(candidate.expected_result);

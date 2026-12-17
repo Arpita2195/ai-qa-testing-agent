@@ -56,10 +56,17 @@ const orchestratorRoutes: FastifyPluginAsync = async (fastify) => {
           branch: body.data.branch,
           environment: body.data.environment,
           maxSteps: body.data.max_steps,
+          createdBy: request.user?.id,
         });
 
         return reply.code(200).send(result);
       } catch (err) {
+        if ((err as { code?: string })?.code === "BUDGET_EXCEEDED" || (err as { statusCode?: number })?.statusCode === 429) {
+          return reply.code(429).send({
+            error: err instanceof Error ? err.message : "AI budget limit exceeded",
+            code: "BUDGET_EXCEEDED",
+          });
+        }
         const message = err instanceof Error ? err.message : String(err);
         return reply.code(500).send({ error: `Orchestration failed: ${message}` });
       }

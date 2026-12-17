@@ -17,7 +17,7 @@ import requirementRoutes from "../routes/requirements";
 import testCaseRoutes from "../routes/testCases";
 import { createAuthHook } from "../services/auth";
 import { AccessDeniedError } from "../services/authService";
-import { callGeminiWithRetry } from "../services/generator";
+import { invokeAIProviderWithRetry } from "../services/generator";
 
 vi.mock("../config/db", () => ({
   pool: {
@@ -27,11 +27,11 @@ vi.mock("../config/db", () => ({
 }));
 
 vi.mock("../services/generator", () => ({
-  callGeminiWithRetry: vi.fn(),
-  isRetryableGeminiError: vi.fn().mockReturnValue(false),
+  invokeAIProviderWithRetry: vi.fn(),
+  isRetryableProviderError: vi.fn().mockReturnValue(false),
 }));
 
-const mockedCallGemini = vi.mocked(callGeminiWithRetry);
+const mockedCallGemini = vi.mocked(invokeAIProviderWithRetry);
 
 describe("TASK 6: Requirements-Based AI Test Case Generation", () => {
   const testProjectId = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";

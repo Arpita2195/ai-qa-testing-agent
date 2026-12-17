@@ -52,8 +52,10 @@ export interface AIGenerateResult {
   text: string;
   promptTokens: number;
   completionTokens: number;
+  cachedTokens?: number;
   totalTokens: number;
   estimatedCostUsd: number;
+  pricingKnown?: boolean;
   model: string;
   provider: AIProviderType;
   durationMs: number;

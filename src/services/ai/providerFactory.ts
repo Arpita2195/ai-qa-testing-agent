@@ -2,7 +2,12 @@ import { GeminiProvider } from "./geminiProvider";
 import { OpenAIProvider } from "./openaiProvider";
 import { OllamaProvider } from "./ollamaProvider";
 import { GroqProvider } from "./groqProvider";
-import { getDecryptedProjectAiConfig, getDefaultModelForProvider } from "./projectAiConfigService";
+import {
+  getDecryptedProjectAiConfig,
+  getDefaultModelForProvider,
+  getDefaultReviewModelForProvider,
+  getEnvApiKeyForProvider,
+} from "./projectAiConfigService";
 import {
   type AIProvider,
   type AIProviderType,
@@ -55,27 +60,77 @@ export async function getAIProviderForProject(
   client?: any,
 ): Promise<AIProvider> {
   if (projectId) {
+    let saved: Awaited<ReturnType<typeof getDecryptedProjectAiConfig>> = null;
     try {
-      const saved = await getDecryptedProjectAiConfig(projectId);
-      if (saved) {
-        const resolvedModel =
-          config?.model?.trim() || saved.model?.trim() || getDefaultModelForProvider(saved.provider);
-        const mergedConfig: AIProviderConfig = {
-          ...config,
-          model: resolvedModel,
-          apiKey: config?.apiKey || saved.apiKey,
-          baseUrl: config?.baseUrl || saved.baseUrl,
-        };
-        return getAIProvider(saved.provider, mergedConfig, client);
-      }
+      saved = await getDecryptedProjectAiConfig(projectId);
     } catch {
-      // In case of error (e.g. DB unavailable or table missing), fall back to Gemini
+      // Only treat DB/table unavailability as unconfigured; never swallow credential/config errors.
+      saved = null;
+    }
+
+    if (saved) {
+      const resolvedModel =
+        config?.model?.trim() || saved.model?.trim() || getDefaultModelForProvider(saved.provider);
+      const mergedConfig: AIProviderConfig = {
+        ...config,
+        model: resolvedModel,
+        apiKey: config?.apiKey !== undefined ? config.apiKey : saved.apiKey,
+        baseUrl: config?.baseUrl !== undefined ? config.baseUrl : saved.baseUrl,
+      };
+      return getAIProvider(saved.provider, mergedConfig, client);
     }
   }
 
   const defaultProvider = "gemini";
   const defaultModel = config?.model?.trim() || getDefaultModelForProvider(defaultProvider);
   return getAIProvider(defaultProvider, { ...config, model: defaultModel }, client);
+}
+
+/**
+ * Resolves the configured independent reviewer AI provider for a project.
+ * Supports Groq (default), OpenAI, Gemini, and Ollama via the unified provider abstraction
+ * without silently switching providers on credential or configuration failure.
+ */
+export async function getReviewerAIProviderForProject(
+  projectId?: string,
+  config?: AIProviderConfig & { provider?: AIProviderType },
+  client?: any,
+): Promise<AIProvider> {
+  let saved: Awaited<ReturnType<typeof getDecryptedProjectAiConfig>> = null;
+  if (projectId) {
+    try {
+      saved = await getDecryptedProjectAiConfig(projectId);
+    } catch {
+      saved = null;
+    }
+  }
+
+  const reviewProvider: AIProviderType = config?.provider || saved?.reviewProvider || "groq";
+  const resolvedModel =
+    config?.model?.trim() || saved?.reviewModel?.trim() || getDefaultReviewModelForProvider(reviewProvider);
+  const resolvedApiKey =
+    reviewProvider === "ollama"
+      ? undefined
+      : config?.apiKey !== undefined
+        ? config.apiKey
+        : saved?.reviewerApiKey ?? getEnvApiKeyForProvider(reviewProvider);
+  const resolvedBaseUrl =
+    config?.baseUrl !== undefined
+      ? config.baseUrl
+      : reviewProvider === "ollama"
+        ? saved?.reviewBaseUrl || process.env.OLLAMA_BASE_URL || "http://127.0.0.1:11434"
+        : undefined;
+
+  return getAIProvider(
+    reviewProvider,
+    {
+      ...config,
+      model: resolvedModel,
+      apiKey: resolvedApiKey,
+      baseUrl: resolvedBaseUrl,
+    },
+    client,
+  );
 }
 
 /**

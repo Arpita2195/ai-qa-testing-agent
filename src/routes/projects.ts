@@ -538,7 +538,16 @@ const projectRoutes: FastifyPluginAsync = async (fastify) => {
 
         activeInteractiveSessions.set(params.data.id, { browser, context, page, timer });
 
-        await page.goto(project.base_url, { waitUntil: "domcontentloaded", timeout: 30000 });
+        try {
+          await page.goto(project.base_url, { waitUntil: "domcontentloaded", timeout: 30000 });
+        } catch (navErr) {
+          clearTimeout(timer);
+          activeInteractiveSessions.delete(params.data.id);
+          await page.close().catch(() => {});
+          await context.close().catch(() => {});
+          await browser.close().catch(() => {});
+          throw navErr;
+        }
 
         return reply.code(200).send({
           message:
@@ -563,6 +572,17 @@ const projectRoutes: FastifyPluginAsync = async (fastify) => {
       const params = projectParamsSchema.safeParse(request.params);
       if (!params.success) {
         return reply.code(400).send({ error: "Invalid project id: expected a UUID" });
+      }
+
+      if (request.user) {
+        try {
+          await assertProjectAccess(request.user, params.data.id, "qa_manager");
+        } catch (err) {
+          if (err instanceof AccessDeniedError) {
+            return reply.code(403).send({ error: err.message });
+          }
+          return reply.code(403).send({ error: "Forbidden." });
+        }
       }
 
       const active = activeInteractiveSessions.get(params.data.id);

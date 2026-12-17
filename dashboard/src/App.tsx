@@ -968,7 +968,9 @@ interface ProjectAiConfig {
   hasPrimaryApiKey?: boolean;
   hasReviewerApiKey?: boolean;
   twoStageReviewEnabled?: boolean;
+  reviewProvider?: "gemini" | "openai" | "ollama" | "groq";
   reviewModel?: string;
+  reviewBaseUrl?: string;
   baseUrl?: string;
   isDefault: boolean;
   updatedAt?: string;
@@ -1057,7 +1059,9 @@ function ProjectSettingsTab({ projectId }: { projectId: string }) {
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null);
 
   const [twoStageReviewEnabled, setTwoStageReviewEnabled] = useState<boolean>(false);
+  const [reviewProvider, setReviewProvider] = useState<"gemini" | "openai" | "ollama" | "groq">("groq");
   const [reviewModel, setReviewModel] = useState<string>("openai/gpt-oss-120b");
+  const [reviewBaseUrl, setReviewBaseUrl] = useState<string>("http://127.0.0.1:11434");
   const [reviewerApiKey, setReviewerApiKey] = useState<string>("");
   const [clearReviewerApiKey, setClearReviewerApiKey] = useState<boolean>(false);
   const [testingReviewer, setTestingReviewer] = useState(false);
@@ -1083,7 +1087,10 @@ function ProjectSettingsTab({ projectId }: { projectId: string }) {
       setApiKey("");
       setClearApiKey(false);
       setTwoStageReviewEnabled(Boolean(config.twoStageReviewEnabled));
-      setReviewModel(config.reviewModel || "openai/gpt-oss-120b");
+      const nextReviewProvider = config.reviewProvider || "groq";
+      setReviewProvider(nextReviewProvider);
+      setReviewModel(config.reviewModel || PROVIDER_INFO[nextReviewProvider].defaultModel);
+      setReviewBaseUrl(config.reviewBaseUrl || "http://127.0.0.1:11434");
       setReviewerApiKey("");
       setClearReviewerApiKey(false);
     }
@@ -1169,7 +1176,9 @@ function ProjectSettingsTab({ projectId }: { projectId: string }) {
         method: "POST",
         body: JSON.stringify({
           testReviewer: true,
+          reviewProvider,
           reviewModel: reviewModel.trim() || undefined,
+          reviewBaseUrl: reviewProvider === "ollama" ? reviewBaseUrl.trim() : undefined,
           reviewerApiKey: reviewerApiKey.trim() || undefined,
         }),
       });
@@ -1177,12 +1186,12 @@ function ProjectSettingsTab({ projectId }: { projectId: string }) {
       if (res.success) {
         setReviewerFeedback({
           type: "success",
-          message: `Groq reviewer connection successful (${res.latencyMs ?? 0}ms latency). Model: ${res.model}.`,
+          message: `Reviewer connection successful (${res.latencyMs ?? 0}ms latency). Provider: ${res.provider}, Model: ${res.model}.`,
         });
       } else {
         setReviewerFeedback({
           type: "error",
-          message: `Groq reviewer test failed: ${res.error || "Unknown error"}`,
+          message: `Reviewer test failed (${res.provider}): ${res.error || "Unknown error"}`,
         });
       }
     } catch (err) {
@@ -1211,7 +1220,9 @@ function ProjectSettingsTab({ projectId }: { projectId: string }) {
           clearApiKey,
           baseUrl: provider === "ollama" ? baseUrl.trim() : undefined,
           twoStageReviewEnabled,
+          reviewProvider,
           reviewModel: reviewModel.trim() || undefined,
+          reviewBaseUrl: reviewProvider === "ollama" ? reviewBaseUrl.trim() : undefined,
           reviewerApiKey: reviewerApiKey.trim() || undefined,
           clearReviewerApiKey,
         }),
@@ -1478,7 +1489,7 @@ function ProjectSettingsTab({ projectId }: { projectId: string }) {
                 <div>
                   <h4 style={{ margin: "0 0 4px 0", fontSize: "1rem" }}>Two-Stage AI Generation & Quality Review</h4>
                   <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
-                    Enable independent review of Gemini-generated test cases using Groq (openai/gpt-oss-120b) for higher accuracy, edge-case validation, and anti-hallucination checks.
+                    Enable independent second-stage AI review for generated test cases using your selected reviewer provider ({PROVIDER_INFO[reviewProvider].name}).
                   </p>
                 </div>
                 <label style={{ display: "flex", alignItems: "center", cursor: canManage ? "pointer" : "default", gap: "8px" }}>
@@ -1496,49 +1507,90 @@ function ProjectSettingsTab({ projectId }: { projectId: string }) {
               {twoStageReviewEnabled && (
                 <div style={{ display: "flex", flexDirection: "column", gap: "12px", marginTop: "12px", background: "#f8fafc", padding: "12px", borderRadius: "6px" }}>
                   <div>
+                    <label htmlFor="review-provider-select" style={{ display: "block", fontWeight: 600, marginBottom: "4px", fontSize: "0.88rem" }}>
+                      Reviewer AI Provider
+                    </label>
+                    <select
+                      id="review-provider-select"
+                      aria-label="Reviewer AI Provider"
+                      value={reviewProvider}
+                      onChange={(e) => {
+                        const next = e.target.value as "gemini" | "openai" | "ollama" | "groq";
+                        setReviewProvider(next);
+                        setReviewModel(PROVIDER_INFO[next].defaultModel);
+                        setReviewerFeedback(null);
+                      }}
+                      disabled={!canManage || saving || testing}
+                      style={{ width: "100%", maxWidth: "420px", padding: "6px 8px", borderRadius: "4px" }}
+                    >
+                      <option value="groq">Groq (LPU)</option>
+                      <option value="openai">OpenAI</option>
+                      <option value="gemini">Google Gemini</option>
+                      <option value="ollama">Ollama (Local)</option>
+                    </select>
+                  </div>
+
+                  <div>
                     <label htmlFor="review-model-input" style={{ display: "block", fontWeight: 600, marginBottom: "4px", fontSize: "0.88rem" }}>
-                      Groq Reviewer Model
+                      Reviewer Model
                     </label>
                     <input
                       id="review-model-input"
                       type="text"
-                      aria-label="Groq Reviewer Model"
+                      aria-label="Reviewer Model"
                       value={reviewModel}
                       onChange={(e) => setReviewModel(e.target.value)}
-                      placeholder="openai/gpt-oss-120b"
+                      placeholder={PROVIDER_INFO[reviewProvider].defaultModel}
                       disabled={!canManage || saving || testing}
                       style={{ width: "100%", maxWidth: "420px", padding: "6px 8px", borderRadius: "4px" }}
                     />
                     <p className="muted" style={{ fontSize: "0.8rem", marginTop: "2px" }}>
-                      Default: openai/gpt-oss-120b (MoE production model on Groq LPU).
+                      Default for {PROVIDER_INFO[reviewProvider].name}: {PROVIDER_INFO[reviewProvider].defaultModel}.
                     </p>
                   </div>
 
+                  {reviewProvider === "ollama" ? (
+                    <div>
+                      <label htmlFor="review-base-url-input" style={{ display: "block", fontWeight: 600, marginBottom: "4px", fontSize: "0.88rem" }}>
+                        Reviewer Ollama Base URL
+                      </label>
+                      <input
+                        id="review-base-url-input"
+                        type="url"
+                        aria-label="Reviewer Ollama Base URL"
+                        value={reviewBaseUrl}
+                        onChange={(e) => setReviewBaseUrl(e.target.value)}
+                        placeholder="http://127.0.0.1:11434"
+                        disabled={!canManage || saving || testing}
+                        style={{ width: "100%", maxWidth: "420px", padding: "6px 8px", borderRadius: "4px" }}
+                      />
+                    </div>
+                  ) : (
                   <div>
                     <label htmlFor="reviewer-api-key-input" style={{ display: "block", fontWeight: 600, marginBottom: "4px", fontSize: "0.88rem" }}>
-                      Groq Reviewer API Key
+                      Reviewer API Key ({PROVIDER_INFO[reviewProvider].name})
                     </label>
                     <div style={{ display: "flex", flexDirection: "column", gap: "4px", maxWidth: "420px" }}>
                       <input
                         id="reviewer-api-key-input"
                         type="password"
-                        aria-label="Groq Reviewer API Key"
+                        aria-label="Reviewer API Key"
                         value={reviewerApiKey}
                         onChange={(e) => {
                           setReviewerApiKey(e.target.value);
                           if (clearReviewerApiKey) setClearReviewerApiKey(false);
                         }}
                         placeholder={
-                          config?.hasReviewerApiKey
-                            ? "•••••••• (Groq key saved in encrypted storage — leave blank to keep)"
-                            : "Enter Groq API key for reviewer"
+                          config?.hasReviewerApiKey && config?.reviewProvider === reviewProvider
+                            ? `•••••••• (${PROVIDER_INFO[reviewProvider].name} key saved in encrypted storage — leave blank to keep)`
+                            : `Enter ${PROVIDER_INFO[reviewProvider].name} API key for reviewer`
                         }
                         disabled={!canManage || saving || testing || clearReviewerApiKey}
                         style={{ padding: "6px 8px", borderRadius: "4px" }}
                       />
-                      {config?.hasReviewerApiKey && (
+                      {config?.hasReviewerApiKey && config?.reviewProvider === reviewProvider && (
                         <div style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "0.82rem" }}>
-                          <span style={{ color: "#16a34a" }}>✓ Groq reviewer key is configured</span>
+                          <span style={{ color: "#16a34a" }}>✓ Reviewer key is configured</span>
                           {canManage && (
                             <button
                               type="button"
@@ -1556,11 +1608,12 @@ function ProjectSettingsTab({ projectId }: { projectId: string }) {
                       )}
                       {clearReviewerApiKey && (
                         <p style={{ color: "#dc2626", fontSize: "0.8rem", margin: 0 }}>
-                          Groq reviewer key will be removed upon saving.
+                          Reviewer key will be removed upon saving.
                         </p>
                       )}
                     </div>
                   </div>
+                  )}
 
                   {reviewerFeedback && (
                     <div
@@ -1579,7 +1632,7 @@ function ProjectSettingsTab({ projectId }: { projectId: string }) {
                       disabled={testingReviewer || saving}
                       style={{ padding: "4px 10px", fontSize: "0.82rem" }}
                     >
-                      {testingReviewer ? "Testing Groq Reviewer..." : "Test Groq Reviewer"}
+                      {testingReviewer ? `Testing ${PROVIDER_INFO[reviewProvider].name} Reviewer...` : `Test ${PROVIDER_INFO[reviewProvider].name} Reviewer`}
                     </button>
                   </div>
                 </div>
@@ -2239,12 +2292,12 @@ function TestNewAppBox({ onProjectCreated }: { onProjectCreated: () => void }) {
     setAccessSaving(true);
     setProgress("Opening headed browser window on the machine. Please log in there.");
     try {
-      await api(`/projects/${activeProject.id}/session/start`, {
+      const res = await api<{ message?: string }>(`/projects/${activeProject.id}/interactive-login`, {
         method: "POST",
         body: JSON.stringify({}),
       });
       setManualSessionStarted(true);
-      setProgress("Browser window opened. Log in manually in that window, then click 'Done'.");
+      setProgress(res.message || "Browser window opened. Log in manually in that window, then click 'Done'.");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setProgress("");
@@ -2259,10 +2312,13 @@ function TestNewAppBox({ onProjectCreated }: { onProjectCreated: () => void }) {
     setAccessSaving(true);
     setProgress("Saving session state…");
     try {
-      await api(`/projects/${activeProject.id}/session/finish`, {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
+      await api<{ message?: string; access_status?: string }>(
+        `/projects/${activeProject.id}/interactive-login/save`,
+        {
+          method: "POST",
+          body: JSON.stringify({}),
+        },
+      );
       setManualSessionStarted(false);
       onProjectCreated();
       await triggerDiscoveryAndGenerate(activeProject.id);
@@ -2610,7 +2666,14 @@ function TestNewAppBox({ onProjectCreated }: { onProjectCreated: () => void }) {
                     type="button"
                     className="secondary"
                     onClick={() => handleRunSingle(tc.id)}
-                    disabled={runningId === tc.id || runningApproved}
+                    disabled={runningId === tc.id || runningApproved || tc.review_status !== "approved"}
+                    title={
+                      tc.review_status === "approved"
+                        ? "Run approved test case"
+                        : tc.review_status === "rejected"
+                        ? "Rejected test cases cannot be executed"
+                        : "Human QA Manager approval is required before execution"
+                    }
                   >
                     {runningId === tc.id ? "Running…" : "Run now"}
                   </button>
@@ -2814,9 +2877,12 @@ function ProjectAccessBar({ project, onUpdate }: { project: Project; onUpdate: (
     setBusy(true);
     setMessage("Opening browser window on server…");
     try {
-      await api(`/projects/${project.id}/session/start`, { method: "POST", body: "{}" });
+      const res = await api<{ message?: string }>(`/projects/${project.id}/interactive-login`, {
+        method: "POST",
+        body: "{}",
+      });
       setManualStarted(true);
-      setMessage("Browser window opened. Log in in that window, then click Done.");
+      setMessage(res.message || "Browser window opened. Log in in that window, then click Done.");
     } catch (err) {
       setMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -2828,7 +2894,10 @@ function ProjectAccessBar({ project, onUpdate }: { project: Project; onUpdate: (
     setBusy(true);
     setMessage("Saving session…");
     try {
-      await api(`/projects/${project.id}/session/finish`, { method: "POST", body: "{}" });
+      await api<{ message?: string; access_status?: string }>(
+        `/projects/${project.id}/interactive-login/save`,
+        { method: "POST", body: "{}" },
+      );
       setManualStarted(false);
       setShowAddAccess(false);
       setMessage("");
@@ -3314,7 +3383,14 @@ function TestCasesTab({ projectId }: { projectId: string }) {
                 type="button"
                 className="secondary"
                 onClick={() => void runSingle(testCase.id)}
-                disabled={runningId === testCase.id || runningAll}
+                disabled={runningId === testCase.id || runningAll || testCase.review_status !== "approved"}
+                title={
+                  testCase.review_status === "approved"
+                    ? "Run approved test case"
+                    : testCase.review_status === "rejected"
+                    ? "Rejected test cases cannot be executed"
+                    : "Human QA Manager approval is required before execution"
+                }
               >
                 {runningId === testCase.id ? "Running…" : "Run now"}
               </button>

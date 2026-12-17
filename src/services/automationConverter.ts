@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { callGeminiWithRetry } from "./generator";
+import { invokeAIProviderWithRetry } from "./generator";
 import { validateMobileDsl } from "./mobile/mobileDsl";
 
 export const webAutomationSchema = z.object({
@@ -521,7 +521,7 @@ For Mobile:
 `;
 
   try {
-    const rawAiOutput = await callGeminiWithRetry(prompt, { projectId: project.id });
+    const rawAiOutput = await invokeAIProviderWithRetry(prompt, { projectId: project.id });
     const jsonMatch = rawAiOutput.match(/\{[\s\S]*\}/);
     if (!jsonMatch) {
       throw new Error("Gemini AI did not return a valid JSON object");

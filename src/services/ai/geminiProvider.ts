@@ -1,6 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 import { env } from "../../config/env";
-import { calculateEstimatedCostUsd } from "./pricing";
+import { calculateDetailedCostUsd } from "./pricing";
 import {
   type AIProvider,
   type AIProviderType,
@@ -19,7 +19,10 @@ export class GeminiProvider implements AIProvider {
   private readonly apiKey: string;
 
   constructor(config: AIProviderConfig = {}, client?: GoogleGenAI) {
-    const apiKey = config.apiKey !== undefined ? config.apiKey : env.GEMINI_API_KEY;
+    const apiKey =
+      config.apiKey !== undefined
+        ? config.apiKey
+        : process.env.GEMINI_API_KEY || env.GEMINI_API_KEY || "";
     if (!client && !apiKey) {
       throw new AIProviderError({
         message: "Gemini API key is not configured",
@@ -117,12 +120,14 @@ export class GeminiProvider implements AIProvider {
       // Extract usage tokens if available from response metadata, else fallback to estimation
       let promptTokens: number;
       let completionTokens: number;
+      let cachedTokens = 0;
       let isUsageEstimated = false;
 
       const usage = (response as any).usageMetadata;
       if (usage && typeof usage.promptTokenCount === "number") {
         promptTokens = usage.promptTokenCount;
         completionTokens = usage.candidatesTokenCount ?? Math.ceil(text.length / 4);
+        cachedTokens = typeof usage.cachedContentTokenCount === "number" ? usage.cachedContentTokenCount : 0;
       } else {
         promptTokens = Math.ceil((options.prompt.length + (options.systemInstruction?.length || 0)) / 4);
         completionTokens = Math.ceil(text.length / 4);
@@ -130,14 +135,22 @@ export class GeminiProvider implements AIProvider {
       }
 
       const totalTokens = promptTokens + completionTokens;
-      const estimatedCostUsd = calculateEstimatedCostUsd(model, promptTokens, completionTokens);
+      const detailedCost = calculateDetailedCostUsd({
+        model,
+        promptTokens,
+        completionTokens,
+        cachedTokens,
+        provider: "gemini",
+      });
 
       return {
         text,
         promptTokens,
         completionTokens,
+        cachedTokens,
         totalTokens,
-        estimatedCostUsd,
+        estimatedCostUsd: detailedCost.estimatedCostUsd,
+        pricingKnown: detailedCost.pricingKnown,
         model,
         provider: "gemini",
         durationMs,

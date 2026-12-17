@@ -73,8 +73,8 @@ describe("generated test case validation", () => {
     const { generateTestCases } = await import("../services/generator");
     const cases = await generateTestCases(pageData);
     expect(cases.map((testCase) => testCase.title)).toEqual(["Fill with sample"]);
-    expect(mocked.prompt).toContain("{{STOCKFLOW_TEST_EMAIL}}");
-    expect(mocked.prompt).toContain("{{STOCKFLOW_TEST_PASSWORD}}");
+    expect(mocked.prompt).toContain("{{APP_USERNAME}}");
+    expect(mocked.prompt).toContain("{{APP_PASSWORD}}");
     expect(mocked.prompt).not.toContain("private-user@example.test");
     expect(mocked.prompt).not.toContain("private-password-fixture");
   });

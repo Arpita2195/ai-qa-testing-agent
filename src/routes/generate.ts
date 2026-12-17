@@ -3,7 +3,7 @@ import { z } from "zod";
 import { pool } from "../config/db";
 import {
   generateSiteTestCases,
-  isRetryableGeminiError,
+  isRetryableProviderError,
 } from "../services/generator";
 import { readSite } from "../services/pageReader";
 import { crawlSite } from "../services/crawler";
@@ -142,7 +142,7 @@ const generateRoutes: FastifyPluginAsync = async (fastify) => {
                 },
               };
             }
-            if (isRetryableGeminiError(error)) {
+            if (isRetryableProviderError(error)) {
               return {
                 status: 503,
                 body: {
@@ -216,6 +216,10 @@ const generateRoutes: FastifyPluginAsync = async (fastify) => {
                 scenarios_planned: loopResult.totalScenariosPlanned,
                 scenarios_generated: loopResult.totalScenariosGenerated,
                 missing_scenarios: loopResult.missingScenarios,
+                skipped_scenarios: loopResult.skippedScenarios,
+                failed_scenarios: loopResult.failedScenarios,
+                ai_review_summary: loopResult.aiReviewSummary,
+                rejected_candidates: loopResult.rejectedCandidates,
                 status: loopResult.status,
                 test_cases: [],
               },
@@ -234,6 +238,10 @@ const generateRoutes: FastifyPluginAsync = async (fastify) => {
               scenarios_planned: loopResult.totalScenariosPlanned,
               scenarios_generated: loopResult.totalScenariosGenerated,
               missing_scenarios: loopResult.missingScenarios,
+              skipped_scenarios: loopResult.skippedScenarios,
+              failed_scenarios: loopResult.failedScenarios,
+              ai_review_summary: loopResult.aiReviewSummary,
+              rejected_candidates: loopResult.rejectedCandidates,
               status: loopResult.status,
               iterations: loopResult.iterations,
               test_cases: loopResult.createdTestCases,
@@ -254,7 +262,7 @@ const generateRoutes: FastifyPluginAsync = async (fastify) => {
               },
             };
           }
-          if (isRetryableGeminiError(error)) {
+          if (isRetryableProviderError(error)) {
             return {
               status: 503,
               body: {
@@ -266,7 +274,14 @@ const generateRoutes: FastifyPluginAsync = async (fastify) => {
           return { status: 500, body: { error: message } };
         }
 
-        const { testCases, skipped_invalid, generation_mode } = generationResult;
+        const {
+          testCases,
+          skipped_invalid,
+          generation_mode,
+          pageResults,
+          status: generationStatus,
+          coverageComplete,
+        } = generationResult;
 
         const existingRows = await pool.query<{ title: string }>(
           "SELECT title FROM test_cases WHERE project_id = $1",
@@ -327,6 +342,9 @@ const generateRoutes: FastifyPluginAsync = async (fastify) => {
               skipped_invalid,
               skipped_duplicate,
               generation_mode,
+              status: generationStatus,
+              coverage_complete: coverageComplete,
+              page_statuses: pageResults,
               test_cases: [],
             },
           };
@@ -339,6 +357,9 @@ const generateRoutes: FastifyPluginAsync = async (fastify) => {
             skipped_invalid,
             skipped_duplicate,
             generation_mode,
+            status: generationStatus,
+            coverage_complete: coverageComplete,
+            page_statuses: pageResults,
             test_cases: createdCases,
           },
         };

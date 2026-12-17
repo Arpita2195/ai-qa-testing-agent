@@ -113,11 +113,13 @@ export function initializeJobHandlers(): void {
     let skippedCount = 0;
     let flakyCount = 0;
 
-    await executeConcurrentPool(
+      await executeConcurrentPool(
       testCases,
       async (tc) => {
         const resultId = randomUUID();
-        const shouldRun = tc.review_status === "approved" || includeNonApproved || Boolean(testCaseId);
+        const shouldRun =
+          tc.review_status === "approved" ||
+          (Boolean(includeNonApproved) && tc.review_status !== "rejected");
 
         let execution: ExtendedWebExecutionResult;
         if (shouldRun) {
@@ -517,7 +519,9 @@ export function initializeJobHandlers(): void {
 
       for (const tc of testCases) {
         const resultId = randomUUID();
-        const shouldRun = tc.review_status === "approved" || includeNonApproved || Boolean(testCaseId);
+        const shouldRun =
+          tc.review_status === "approved" ||
+          (Boolean(includeNonApproved) && tc.review_status !== "rejected");
 
         const effectiveSteps =
           tc.mobile_steps && tc.mobile_steps.length > 0
@@ -704,7 +708,7 @@ export function initializeJobHandlers(): void {
           "SELECT name FROM projects WHERE id = $1",
           [projectId],
         );
-        const appName = projectRes.rows[0]?.name || "StockFlow";
+        const appName = projectRes.rows[0]?.name || "Application";
 
         const loopResult = await runLoopGeneration(siteData, {
           projectId,
@@ -733,7 +737,7 @@ export function initializeJobHandlers(): void {
         "SELECT name FROM projects WHERE id = $1",
         [projectId],
       );
-      const appName = projectRes.rows[0]?.name || "StockFlow";
+      const appName = projectRes.rows[0]?.name || "Application";
       const targetPageData = pageData || { elements: [] };
       const generated = await generateTestCases(targetPageData, appName, { projectId });
 
